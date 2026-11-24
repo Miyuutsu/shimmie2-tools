@@ -525,10 +525,28 @@ def _scan_post_dir(directory: Path) -> tuple[list[Path], list[Path], Path | None
     return media, archives, json_path
 
 
+def _hydrate_group_meta(group: PostGroup, artist_override: str | None) -> None:
+    """Loads metadata.json / post.json onto a PostGroup when deferred during fast-skip scanning."""
+    if not group.json_path:
+        return
+    meta = _load_json_meta(group.json_path)
+    group.meta = meta
+    if meta.post_id:
+        group.post_id = meta.post_id
+    if not artist_override and meta.artist_name:
+        group.artist_raw = meta.artist_name
+    if meta.creator_id:
+        group.creator_id = meta.creator_id
+    if meta.platform:
+        group.platform = meta.platform
+
+
 def _scan_artist_unit(
     artist_dir: Path,
     default_platform: str,
     artist_override: str | None,
+    *,
+    load_json: bool = True,
 ) -> list[PostGroup]:
     """Scans a single artist folder into PostGroups using fast os.scandir calls."""
     raw_artist, cid = _extract_artist_and_cid(artist_override or artist_dir.name)
@@ -588,7 +606,7 @@ def _scan_artist_unit(
         if not main_files and not thumb_files and not json_path:
             continue
 
-        meta = _load_json_meta(json_path) if json_path else ParsedPostMeta()
+        meta = _load_json_meta(json_path) if (load_json and json_path) else ParsedPostMeta()
         post_id = meta.post_id
         if not post_id and (m := POST_DIR_ID_RE.match(p_dir.name)):
             post_id = m.group(1)
@@ -889,17 +907,18 @@ def _resolve_thumbnails_with_safeguards(
         return selected, []
 
     expected_count = len(group.meta.manifest)
-    has_media_archives, has_encrypted = _archives_may_contain_media(group.archives)
-    enc_note = " [encrypted]" if has_encrypted else ""
 
     if not group.main_files:
-        if has_media_archives and not promote_archive_thumbs:
-            review_log.append(
-                f"[ARCHIVE_SHADOW]{enc_note} {group.post_dir} | 0 main media, "
-                f"{len(group.archives)} archive(s), {len(thumb_files)} thumb(s) skipped "
-                "(originals may be inside archive)"
-            )
-            return selected, []
+        if group.archives and not promote_archive_thumbs:
+            has_media_archives, has_encrypted = _archives_may_contain_media(group.archives)
+            if has_media_archives:
+                enc_note = " [encrypted]" if has_encrypted else ""
+                review_log.append(
+                    f"[ARCHIVE_SHADOW]{enc_note} {group.post_dir} | 0 main media, "
+                    f"{len(group.archives)} archive(s), {len(thumb_files)} thumb(s) skipped "
+                    "(originals may be inside archive)"
+                )
+                return selected, []
 
         unique_thumbs, dup_thumbs = _dedup_files_by_md5(thumb_files, hash_cache)
         if expected_count > 0 and len(unique_thumbs) > expected_count + 1:
@@ -911,6 +930,13 @@ def _resolve_thumbnails_with_safeguards(
 
         selected.extend((t, True) for t in unique_thumbs)
         return selected, dup_thumbs
+
+    main_stems = {f.stem.lower() for f in group.main_files}
+    thumb_stems = {t.stem.lower() for t in thumb_files}
+    unmatched_thumbs = [t for t in thumb_files if t.stem.lower() not in main_stems]
+
+    if not unmatched_thumbs:
+        return selected, []
 
     if expected_count > 0:
         attachment_hashes = {
@@ -929,19 +955,15 @@ def _resolve_thumbnails_with_safeguards(
         elif len(group.main_files) >= expected_count:
             return selected, []
 
-    main_stems = {f.stem.lower() for f in group.main_files}
-    thumb_stems = {t.stem.lower() for t in thumb_files}
-    unmatched_thumbs = [t for t in thumb_files if t.stem.lower() not in main_stems]
-
-    if not unmatched_thumbs:
-        return selected, []
-
-    if has_media_archives and not promote_archive_thumbs:
-        review_log.append(
-            f"[ARCHIVE_SHADOW]{enc_note} {group.post_dir} | {len(group.main_files)} main, "
-            f"{len(group.archives)} archive(s), {len(unmatched_thumbs)} unmatched thumb(s) skipped"
-        )
-        return selected, []
+    if group.archives and not promote_archive_thumbs:
+        has_media_archives, has_encrypted = _archives_may_contain_media(group.archives)
+        if has_media_archives:
+            enc_note = " [encrypted]" if has_encrypted else ""
+            review_log.append(
+                f"[ARCHIVE_SHADOW]{enc_note} {group.post_dir} | {len(group.main_files)} main, "
+                f"{len(group.archives)} archive(s), {len(unmatched_thumbs)} unmatched thumb(s) skipped"
+            )
+            return selected, []
 
     if main_stems.isdisjoint(thumb_stems):
         review_log.append(
@@ -1062,6 +1084,9 @@ def _commit_artist_records(
     empty_posts: list[tuple[str, str, str, str, str, str, str, int, int, str]],
     unit_path: str,
     staging_dir: str,
+    *,
+    mark_completed: bool = True,
+    completed_files_count: int | None = None,
 ) -> None:
     """Commits portable rows to timeline_index.db and local paths/checkpoints to staging_state.db."""
     primary_records = [r for r in records if r.staged_path]
@@ -1165,17 +1190,21 @@ def _commit_artist_records(
             empty_posts,
         )
 
-    state_conn.execute(
-        """
-        INSERT INTO completed_units (unit_path, staging_dir, completed_at, files_count)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(unit_path) DO UPDATE SET
-            staging_dir = excluded.staging_dir,
-            completed_at = excluded.completed_at,
-            files_count = excluded.files_count
-        """,
-        (unit_path, staging_dir, datetime.now(timezone.utc).isoformat(), len(primary_records)),
-    )
+    if mark_completed:
+        final_count = (
+            completed_files_count if completed_files_count is not None else len(primary_records)
+        )
+        state_conn.execute(
+            """
+            INSERT INTO completed_units (unit_path, staging_dir, completed_at, files_count)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(unit_path) DO UPDATE SET
+                staging_dir = excluded.staging_dir,
+                completed_at = excluded.completed_at,
+                files_count = excluded.files_count
+            """,
+            (unit_path, staging_dir, datetime.now(timezone.utc).isoformat(), final_count),
+        )
     timeline_conn.commit()
     state_conn.commit()
 
@@ -1188,8 +1217,10 @@ def _stamp_existing_staging_sidecars(
         print(f"[ERROR] Staging state DB not found: {state_db_path}")
         return
 
-    out_resolved = str(out_dir.resolve())
+    out_resolved_path = out_dir.resolve()
+    out_resolved = str(out_resolved_path)
     stamped = 0
+    tracked_paths: set[str] = set()
     with sqlite3.connect(state_db_path) as conn:
         cur = conn.execute(
             "SELECT staged_path, artist, source_url, extra_tags "
@@ -1200,6 +1231,7 @@ def _stamp_existing_staging_sidecars(
             for staged_str, artist, source_url, extra_csv in batch:
                 if not staged_str:
                     continue
+                tracked_paths.add(os.path.abspath(staged_str))
                 staged_file = Path(staged_str)
                 if not staged_file.is_file():
                     continue
@@ -1212,6 +1244,20 @@ def _stamp_existing_staging_sidecars(
                     stamped += 1
 
     print(f"[✓] Stamped metadata tags onto {stamped:,} surviving sidecars in {out_resolved}")
+
+    if out_resolved_path.is_dir():
+        untracked = 0
+        for f in out_resolved_path.rglob("*"):
+            if f.suffix.lower() not in MEDIA_EXTS or not f.is_file():
+                continue
+            if os.path.abspath(f) not in tracked_paths:
+                untracked += 1
+        if untracked:
+            print(
+                f"[⚠️ WARNING] {untracked:,} media file(s) in {out_resolved} have no matching "
+                "row in staging_state.db and were NOT stamped (likely leftover symlinks from "
+                "an interrupted or moved staging run)."
+            )
 
 
 def run_prep_paid(args) -> None:
@@ -1237,9 +1283,12 @@ def run_prep_paid(args) -> None:
     default_platform = (getattr(args, "platform", "") or "").strip().lower()
     artist_override = getattr(args, "artist", None)
     thumb_tag = (getattr(args, "thumb_tag", "thumbnail_only") or "thumbnail_only").strip().lower()
+    start_files = max(1, int(getattr(args, "start_files", 1) or 1))
     max_files = max(0, int(getattr(args, "max_files", 0) or 0))
+    start_artists = max(1, int(getattr(args, "start_artists", 1) or 1))
     max_artists = max(0, int(getattr(args, "max_artists", 0) or 0))
     rescan = bool(getattr(args, "rescan", False))
+    explicit_slice = start_files > 1 or start_artists > 1
 
     base_pretags = [t.strip().lower() for t in (args.pretags or "").split(",") if t.strip()]
     if "paid_reward" not in base_pretags:
@@ -1251,6 +1300,20 @@ def run_prep_paid(args) -> None:
         print("[!] No artist or post directories found.")
         return
 
+    total_discovered_artists = len(artist_units)
+    if start_artists > 1:
+        if start_artists > total_discovered_artists:
+            print(
+                f"[!] --start-artists {start_artists:,} exceeds discovered artist count "
+                f"({total_discovered_artists:,}). Nothing to do."
+            )
+            return
+        artist_units = artist_units[start_artists - 1 :]
+        print(
+            f"[INFO] Starting at artist #{start_artists:,} of {total_discovered_artists:,} "
+            f"(skipped first {start_artists - 1:,})."
+        )
+
     out_str = str(out_dir)
     src_str = str(src_root)
     review_path = out_dir / "needs_review.log"
@@ -1261,8 +1324,12 @@ def run_prep_paid(args) -> None:
     total_covers = 0
     total_anomalies = 0
     total_dups = 0
+    total_prev_skipped = 0
     artists_done = 0
-    artists_skipped = 0
+    artists_skipped_by_start = 0
+    skip_target = start_files - 1
+    files_skipped = 0
+    reached_start_logged = skip_target == 0
     empty_counts: dict[str, int] = defaultdict(int)
 
     with (
@@ -1275,11 +1342,18 @@ def run_prep_paid(args) -> None:
 
         anchors = _load_anchors(timeline_conn)
 
+        completed_counts = {
+            row[0]: int(row[1])
+            for row in state_conn.execute("SELECT unit_path, files_count FROM completed_units")
+        }
         completed_set: set[str] = set()
-        if not rescan:
-            completed_set = {
-                row[0] for row in state_conn.execute("SELECT unit_path FROM completed_units")
-            }
+        if not rescan and not explicit_slice:
+            completed_set = set(completed_counts)
+        elif explicit_slice and not rescan:
+            print(
+                "[INFO] Manual start offset active (--start-files / --start-artists): "
+                "ignoring completed_units to stage the requested slice."
+            )
 
         pending_units = [u for u in artist_units if str(u) not in completed_set]
         artists_skipped = len(artist_units) - len(pending_units)
@@ -1314,6 +1388,12 @@ def run_prep_paid(args) -> None:
             else tqdm.tqdm(total=target_artists, desc="Artists", unit="artist", position=0)
         )
 
+        artist_records: list[StagedRecord] = []
+        artist_review: list[str] = []
+        artist_empty_posts: list[tuple[str, str, str, str, str, str, str, int, int, str]] = []
+        artist_empty_lines: list[str] = []
+        current_unit_str = ""
+
         try:
             for artist_dir in pending_units:
                 if (max_files and total_staged >= max_files) or (
@@ -1322,8 +1402,14 @@ def run_prep_paid(args) -> None:
                     break
 
                 unit_str = str(artist_dir)
+                current_unit_str = unit_str
                 short_name = artist_dir.name[:22]
-                if max_files > 0:
+                if files_skipped < skip_target:
+                    overall_pbar.set_postfix(
+                        skipping=f"{files_skipped:,}/{skip_target:,}",
+                        artist=short_name,
+                    )
+                elif max_files > 0:
                     overall_pbar.set_postfix(
                         artists=f"{artists_done}/{len(pending_units)}",
                         artist=short_name,
@@ -1331,14 +1417,68 @@ def run_prep_paid(args) -> None:
                 else:
                     overall_pbar.set_postfix(staged=total_staged, artist=short_name)
 
-                groups = _scan_artist_unit(artist_dir, default_platform, artist_override)
-                if not groups:
-                    if not args.dry_run:
-                        _commit_artist_records(timeline_conn, state_conn, [], [], unit_str, out_str)
-                    artists_done += 1
-                    if max_files == 0:
-                        overall_pbar.update(1)
+                promote_archive_thumbs = bool(getattr(args, "promote_archive_thumbs", False))
+                still_skipping = files_skipped < skip_target
+
+                # Fast-skip entire already-completed artist in O(1) via completed_units.files_count
+                if (
+                    still_skipping
+                    and unit_str in completed_counts
+                    and files_skipped + completed_counts[unit_str] <= skip_target
+                ):
+                    files_skipped += completed_counts[unit_str]
+                    artists_skipped_by_start += 1
+                    overall_pbar.set_postfix(
+                        skipping=f"{files_skipped:,}/{skip_target:,}",
+                        artist=short_name,
+                    )
                     continue
+
+                groups = _scan_artist_unit(
+                    artist_dir,
+                    default_platform,
+                    artist_override,
+                    load_json=not still_skipping,
+                )
+                if not groups:
+                    if files_skipped >= skip_target:
+                        if not args.dry_run:
+                            _commit_artist_records(
+                                timeline_conn,
+                                state_conn,
+                                [],
+                                [],
+                                unit_str,
+                                out_str,
+                                mark_completed=True,
+                                completed_files_count=0,
+                            )
+                        artists_done += 1
+                        if max_files == 0:
+                            overall_pbar.update(1)
+                    else:
+                        artists_skipped_by_start += 1
+                    continue
+
+                if still_skipping:
+                    est_artist_files = sum(
+                        len(g.main_files)
+                        if g.main_files
+                        else (
+                            0 if (g.archives and not promote_archive_thumbs) else len(g.thumb_files)
+                        )
+                        for g in groups
+                    )
+                    if files_skipped + est_artist_files <= skip_target:
+                        files_skipped += est_artist_files
+                        artists_skipped_by_start += 1
+                        overall_pbar.set_postfix(
+                            skipping=f"{files_skipped:,}/{skip_target:,}",
+                            artist=short_name,
+                        )
+                        continue
+                    for g in groups:
+                        _hydrate_group_meta(g, artist_override)
 
                 if not args.dry_run:
                     _upsert_group_anchors(timeline_conn, groups, anchors)
@@ -1352,14 +1492,35 @@ def run_prep_paid(args) -> None:
                     )
                 }
 
-                artist_records: list[StagedRecord] = []
-                artist_review: list[str] = []
-                artist_empty_posts: list[
-                    tuple[str, str, str, str, str, str, str, int, int, str]
-                ] = []
-                artist_empty_lines: list[str] = []
+                # In normal resume mode, skip files already staged/indexed for a partial artist
+                prev_staged_paths: set[str] = set()
+                prev_timeline_md5s: set[str] = set()
+                if not rescan and not explicit_slice:
+                    prev_staged_paths = set(cached_files)
+                    unit_slugs = {
+                        _clean_artist_slug(g.artist_raw, mappings.artist)
+                        for g in groups
+                        if g.artist_raw
+                    }
+                    if unit_slugs:
+                        placeholders = ",".join(["?"] * len(unit_slugs))
+                        prev_timeline_md5s = {
+                            row[0].lower()
+                            for row in timeline_conn.execute(
+                                f"SELECT md5 FROM timeline_items WHERE artist IN ({placeholders})",
+                                tuple(unit_slugs),
+                            )
+                        }
+
+                artist_records = []
+                artist_review = []
+                artist_empty_posts = []
+                artist_empty_lines = []
                 seen_md5: set[str] = set()
                 artist_bytes_read = 0
+                artist_staged_count = 0
+                hit_max_files = False
+                skipped_in_artist = False
 
                 est_files = sum(
                     len(g.main_files) + (len(g.thumb_files) if not g.main_files else 0)
@@ -1373,6 +1534,10 @@ def run_prep_paid(args) -> None:
                     leave=False,
                 ) as file_pbar:
                     for group in groups:
+                        if max_files and total_staged >= max_files:
+                            hit_max_files = True
+                            break
+
                         artist_slug = _clean_artist_slug(group.artist_raw, mappings.artist)
                         pub_ts, date_src = _resolve_post_timestamp(group, anchors)
                         source_url = _build_source_url(group)
@@ -1381,6 +1546,8 @@ def run_prep_paid(args) -> None:
                         pid_pad = f"{pid_num:010d}" if pid_num else "0000000000"
 
                         if not group.main_files and not group.thumb_files and group.json_path:
+                            if files_skipped < skip_target:
+                                continue
                             expected_media = len(group.meta.manifest)
                             if group.archives:
                                 status = "ARCHIVE_ONLY"
@@ -1411,15 +1578,46 @@ def run_prep_paid(args) -> None:
                                 )
                             continue
 
+                        if files_skipped < skip_target:
+                            cover_stems = group.meta.cover_stems
+                            fast_count = (
+                                sum(
+                                    1
+                                    for f in group.main_files
+                                    if f.stem.lower() not in cover_stems
+                                )
+                                if group.main_files
+                                else (
+                                    0
+                                    if (group.archives and not promote_archive_thumbs)
+                                    else sum(
+                                        1
+                                        for t in group.thumb_files
+                                        if t.stem.lower() not in cover_stems
+                                    )
+                                )
+                            )
+                            if files_skipped + fast_count <= skip_target:
+                                files_skipped += fast_count
+                                skipped_in_artist = True
+                                file_pbar.update(fast_count)
+                                if files_skipped == skip_target or fast_count >= 50:
+                                    overall_pbar.set_postfix(
+                                        skipping=f"{files_skipped:,}/{skip_target:,}",
+                                        artist=short_name,
+                                        refresh=False,
+                                    )
+                                continue
+
                         hash_cache: dict[Path, tuple[str, str]] = {}
                         candidates, dup_thumbs = _resolve_thumbnails_with_safeguards(
                             group,
                             artist_review,
                             hash_cache,
-                            promote_archive_thumbs=getattr(args, "promote_archive_thumbs", False),
+                            promote_archive_thumbs=promote_archive_thumbs,
                         )
 
-                        for dup_path, dup_md5 in dup_thumbs:
+                        for dup_path, dup_md5 in dup_thumbs if files_skipped >= skip_target else ():
                             try:
                                 dup_st = dup_path.stat()
                             except OSError:
@@ -1465,6 +1663,10 @@ def run_prep_paid(args) -> None:
                         has_manifest_hashes = any(s.sha256 for s in group.meta.manifest)
 
                         for idx, (file_path, is_thumb) in enumerate(candidates):
+                            if max_files and total_staged >= max_files:
+                                hit_max_files = True
+                                break
+
                             file_pbar.update(1)
                             if (
                                 group.meta.cover_stems
@@ -1480,7 +1682,28 @@ def run_prep_paid(args) -> None:
                             if st.st_size <= 0:
                                 continue
 
+                            if files_skipped < skip_target:
+                                files_skipped += 1
+                                skipped_in_artist = True
+                                if files_skipped % 500 == 0 or files_skipped == skip_target:
+                                    overall_pbar.set_postfix(
+                                        skipping=f"{files_skipped:,}/{skip_target:,}",
+                                        artist=short_name,
+                                        refresh=False,
+                                    )
+                                continue
+
+                            if not reached_start_logged:
+                                reached_start_logged = True
+                                tqdm.tqdm.write(
+                                    f"[INFO] Reached --start-files {start_files:,} in "
+                                    f"'{artist_dir.name}' (skipped {files_skipped:,} file(s))."
+                                )
+
                             orig_str = str(file_path)
+                            if prev_staged_paths and orig_str in prev_staged_paths:
+                                total_prev_skipped += 1
+                                continue
                             need_sha = (
                                 has_manifest_hashes
                                 and not is_thumb
@@ -1508,6 +1731,10 @@ def run_prep_paid(args) -> None:
                                     read=f"{artist_bytes_read / 1_048_576:.0f}MB",
                                     refresh=False,
                                 )
+
+                            if prev_timeline_md5s and md5 in prev_timeline_md5s:
+                                total_prev_skipped += 1
+                                continue
 
                             if md5 in seen_md5:
                                 total_dups += 1
@@ -1580,6 +1807,7 @@ def run_prep_paid(args) -> None:
                                 )
                             )
                             total_staged += 1
+                            artist_staged_count += 1
                             if is_thumb:
                                 total_thumbs += 1
                             if max_files > 0:
@@ -1591,18 +1819,39 @@ def run_prep_paid(args) -> None:
                                     refresh=False,
                                 )
 
+                            if not args.dry_run and len(artist_records) >= 1000:
+                                _commit_artist_records(
+                                    timeline_conn,
+                                    state_conn,
+                                    artist_records,
+                                    artist_empty_posts,
+                                    unit_str,
+                                    out_str,
+                                    mark_completed=False,
+                                )
+                                artist_records.clear()
+                                artist_empty_posts.clear()
+
+                        if hit_max_files:
+                            break
+
                 if artist_review:
                     total_anomalies += len(artist_review)
                     out_dir.mkdir(parents=True, exist_ok=True)
                     with review_path.open("a", encoding="utf-8") as rf:
                         rf.write("\n".join(artist_review) + "\n")
+                    artist_review.clear()
 
                 if artist_empty_lines:
                     out_dir.mkdir(parents=True, exist_ok=True)
                     with empty_log_path.open("a", encoding="utf-8") as ef:
                         ef.write("\n".join(artist_empty_lines) + "\n")
+                    artist_empty_lines.clear()
 
-                if not args.dry_run:
+                mark_done = (
+                    not hit_max_files and not skipped_in_artist and files_skipped >= skip_target
+                )
+                if not args.dry_run and (artist_records or artist_empty_posts or mark_done):
                     _commit_artist_records(
                         timeline_conn,
                         state_conn,
@@ -1610,22 +1859,62 @@ def run_prep_paid(args) -> None:
                         artist_empty_posts,
                         unit_str,
                         out_str,
+                        mark_completed=mark_done,
+                        completed_files_count=artist_staged_count,
                     )
-                artists_done += 1
-                if max_files == 0:
-                    overall_pbar.update(1)
+                    artist_records.clear()
+                    artist_empty_posts.clear()
+
+                if hit_max_files:
+                    tqdm.tqdm.write(
+                        f"[INFO] Reached --max-files {max_files:,} mid-artist '{artist_dir.name}' "
+                        f"(checkpointed {artist_staged_count:,} file(s); artist left incomplete for next batch)."
+                    )
+                    break
+
+                if files_skipped >= skip_target:
+                    artists_done += 1
+                    if max_files == 0:
+                        overall_pbar.update(1)
+                else:
+                    artists_skipped_by_start += 1
         finally:
+            if artist_review:
+                total_anomalies += len(artist_review)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                with review_path.open("a", encoding="utf-8") as rf:
+                    rf.write("\n".join(artist_review) + "\n")
+            if artist_empty_lines:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                with empty_log_path.open("a", encoding="utf-8") as ef:
+                    ef.write("\n".join(artist_empty_lines) + "\n")
+            if not args.dry_run and current_unit_str and (artist_records or artist_empty_posts):
+                _commit_artist_records(
+                    timeline_conn,
+                    state_conn,
+                    artist_records,
+                    artist_empty_posts,
+                    current_unit_str,
+                    out_str,
+                    mark_completed=False,
+                )
             overall_pbar.close()
             timeline_conn.commit()
             timeline_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
 
     mode_lbl = "DRY RUN" if args.dry_run else "STAGED"
-    remaining = max(0, len(pending_units) - artists_done)
+    remaining = max(0, len(pending_units) - artists_done - artists_skipped_by_start)
+    extra_notes: list[str] = []
+    if files_skipped:
+        extra_notes.append(f"{files_skipped:,} skipped via --start-files")
+    if total_prev_skipped:
+        extra_notes.append(f"{total_prev_skipped:,} already staged/indexed skipped")
+    extra_str = f" | {', '.join(extra_notes)}" if extra_notes else ""
     print(
         f"\n[✓] prep-paid complete ({mode_lbl}): {artists_done:,} artist(s) processed "
         f"({remaining:,} remaining) | {total_staged:,} staged "
         f"({total_thumbs:,} thumbs, {total_dups:,} dup originals tracked, "
-        f"{total_covers:,} covers skipped, {total_anomalies:,} anomalies)."
+        f"{total_covers:,} covers skipped, {total_anomalies:,} anomalies){extra_str}."
     )
     if empty_counts:
         summary = ", ".join(f"{k}={v:,}" for k, v in sorted(empty_counts.items()))

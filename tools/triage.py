@@ -206,24 +206,6 @@ TEXT_LANG_TAGS = {
     "korean_text",
 }
 
-PROTECTED_RESOS = (
-    (1280, 720),
-    (1600, 900),
-    (1920, 1080),
-    (2560, 1440),
-    (3840, 2160),
-    (1200, 900),
-)
-PROTECTED_VARIANCE = 0.10
-
-
-def _hits_protected_reso(w: int, h: int) -> tuple[int, int] | None:
-    """Returns the protected (pw, ph) if (w, h) falls within ±10% of a protected standard resolution."""
-    for pw, ph in PROTECTED_RESOS:
-        if abs(w - pw) <= pw * PROTECTED_VARIANCE and abs(h - ph) <= ph * PROTECTED_VARIANCE:
-            return (pw, ph)
-    return None
-
 
 def _load_thumbnail_only_paths(target_dir: Path) -> set[str]:
     """Loads staged symlink paths marked thumbnail_only in staging_state.db for target_dir."""
@@ -585,7 +567,7 @@ def _reset_triage_state(
     return restored_files, removed_sidecars
 
 
-def _parse_reso_fluff(raw_spec: str | None) -> set[tuple[int, int]]:
+def _parse_reso_list(raw_spec: str | None) -> set[tuple[int, int]]:
     """Parses comma-separated 'WxH' strings into a set of (width, height) integer tuples."""
     if not raw_spec:
         return set()
@@ -597,17 +579,27 @@ def _parse_reso_fluff(raw_spec: str | None) -> set[tuple[int, int]]:
         w_str, h_str = clean.split("x", 1)
         try:
             w, h = int(w_str.strip()), int(h_str.strip())
-            if prot := _hits_protected_reso(w, h):
-                print(
-                    f"[WARNING] Ignoring --reso-fluff entry {w}x{h}: "
-                    f"within ±{int(PROTECTED_VARIANCE * 100)}% of protected resolution {prot[0]}x{prot[1]}."
-                )
-                continue
             if w > 0 and h > 0:
                 res_set.add((w, h))
         except ValueError:
             pass
     return res_set
+
+
+def _parse_thumb_fluff(raw_spec: str | None) -> set[int]:
+    """Parses comma-separated longest-side pixel caps (e.g., '800' or '600,800') into a set of ints."""
+    if not raw_spec:
+        return set()
+    caps: set[int] = set()
+    for item in raw_spec.split(","):
+        clean = item.strip().lower().removesuffix("px")
+        if not clean:
+            continue
+        with suppress(ValueError):
+            val = int(clean)
+            if val > 0:
+                caps.add(val)
+    return caps
 
 
 def _collect_candidate_files(
@@ -706,6 +698,9 @@ def _evaluate_stage2_file(
     min_size: int,
     max_ratio: float,
     reso_fluff: set[tuple[int, int]],
+    thumb_fluff: set[int] | None = None,
+    min_long_side: int = 0,
+    reso_protect: set[tuple[int, int]] | None = None,
 ) -> tuple[TriageVerdict | None, float]:
     """Single-open header inspection returning (fluff_verdict_or_None, aspect_ratio)."""
     if cached_meta := read_xattr_media_meta(file_path):
@@ -735,40 +730,67 @@ def _evaluate_stage2_file(
         )
 
     w_over_h = width / height
-
-    if any(abs(width - rw) <= 2 and abs(height - rh) <= 2 for rw, rh in reso_fluff):
-        return (
-            TriageVerdict(
-                file_path, "FLUFF", "Stage 2 (Resolution)", f"matched_reso_fluff ({width}x{height})"
-            ),
-            w_over_h,
-        )
-
     shortest = min(width, height)
     longest = max(width, height)
     ratio = longest / shortest
+    is_image = file_path.suffix.lower() in IMAGE_EXTS
+    is_reso_protected = bool(reso_protect and (width, height) in reso_protect)
 
-    if shortest < min_size:
-        return (
-            TriageVerdict(
-                file_path,
-                "FLUFF",
-                "Stage 2 (Geometry)",
-                f"small_dimensions ({width}x{height}, shortest={shortest}px < {min_size}px)",
-            ),
-            w_over_h,
-        )
+    if not is_reso_protected:
+        if any(abs(width - rw) <= 2 and abs(height - rh) <= 2 for rw, rh in reso_fluff):
+            return (
+                TriageVerdict(
+                    file_path,
+                    "FLUFF",
+                    "Stage 2 (Resolution)",
+                    f"matched_reso_fluff ({width}x{height})",
+                ),
+                w_over_h,
+            )
 
-    if ratio > max_ratio or w_over_h >= 2.65:
-        return (
-            TriageVerdict(
-                file_path,
-                "FLUFF",
-                "Stage 2 (Geometry)",
-                f"banner_or_extreme_aspect_ratio ({width}x{height}, w/h={w_over_h:.2f})",
-            ),
-            w_over_h,
-        )
+        if thumb_fluff and is_image and longest in thumb_fluff:
+            return (
+                TriageVerdict(
+                    file_path,
+                    "FLUFF",
+                    "Stage 2 (Resolution)",
+                    f"matched_thumb_fluff ({width}x{height}, longest={longest}px)",
+                ),
+                w_over_h,
+            )
+
+        if min_long_side > 0 and is_image and longest < min_long_side:
+            return (
+                TriageVerdict(
+                    file_path,
+                    "FLUFF",
+                    "Stage 2 (Resolution)",
+                    f"small_longest_side ({width}x{height}, longest={longest}px < {min_long_side}px)",
+                ),
+                w_over_h,
+            )
+
+        if shortest < min_size:
+            return (
+                TriageVerdict(
+                    file_path,
+                    "FLUFF",
+                    "Stage 2 (Geometry)",
+                    f"small_dimensions ({width}x{height}, shortest={shortest}px < {min_size}px)",
+                ),
+                w_over_h,
+            )
+
+        if ratio > max_ratio or w_over_h >= 2.65:
+            return (
+                TriageVerdict(
+                    file_path,
+                    "FLUFF",
+                    "Stage 2 (Geometry)",
+                    f"banner_or_extreme_aspect_ratio ({width}x{height}, w/h={w_over_h:.2f})",
+                ),
+                w_over_h,
+            )
 
     if camera_info:
         return (
@@ -1078,11 +1100,11 @@ def _classify_stage3b_verdict(
     sketch_conf = raw_gens.get("sketch", 0.0)
     is_draft_style = (
         raw_gens.get("lineart", 0.0) >= 0.35
-        or raw_gens.get("monochrome", 0.0) >= 0.50
+        or raw_gens.get("monochrome", 0.0) >= 0.80
         or raw_gens.get("greyscale", 0.0) >= 0.50
         or raw_gens.get("wip", 0.0) >= 0.25
     )
-    if sketch_conf >= 0.70 or (sketch_conf >= 0.55 and is_draft_style):
+    if sketch_conf >= 0.70 or (sketch_conf >= 0.15 and is_draft_style):
         return TriageVerdict(
             src_path,
             "FLUFF",
@@ -1439,7 +1461,10 @@ def run_triage(args) -> None:
     protect_thumbs = bool(getattr(args, "protect_thumbs", False))
     protected_thumbs = thumb_only_paths if protect_thumbs else set()
 
-    reso_fluff = _parse_reso_fluff(getattr(args, "reso_fluff", ""))
+    reso_fluff = _parse_reso_list(getattr(args, "reso_fluff", ""))
+    reso_protect = _parse_reso_list(getattr(args, "reso_protect", ""))
+    thumb_fluff = _parse_thumb_fluff(getattr(args, "thumb_fluff", ""))
+    min_long_side = max(0, int(getattr(args, "min_long_side", 0) or 0))
 
     candidates = _collect_candidate_files(
         base_dir,
@@ -1469,6 +1494,19 @@ def run_triage(args) -> None:
             )
     if reso_fluff:
         print(f"📐  Reso Fluff:       {', '.join(f'{w}x{h}' for w, h in sorted(reso_fluff))}")
+    if reso_protect:
+        print(
+            f"🛡️  Reso Protect:     {', '.join(f'{w}x{h}' for w, h in sorted(reso_protect))} (exact)"
+        )
+    if thumb_fluff:
+        print(
+            f"📐  Thumb Fluff:      {', '.join(f'{px}px' for px in sorted(thumb_fluff))} (longest side)"
+        )
+    if min_long_side:
+        print(f"📐  Min Long Side:    {min_long_side}px (images)")
+    ignore_existing = bool(getattr(args, "ignore_existing", False))
+    if ignore_existing:
+        print("⚠️  Stage 1 Bypass:   Enabled (--ignore-existing: ignoring Postgres & posts_cache.db)")
     print(f"🔍  Candidates:       {len(candidates):,} files")
     print(f"🧵  Worker Threads:   {args.threads}")
     print(f"🧪  Dry Run:          {args.dry_run}\n")
@@ -1479,32 +1517,40 @@ def run_triage(args) -> None:
 
     try:
         # --- Stage 1: Fast Bulk MD5-Only Lookup (Zero Image Decoding) ---
-        print("[Stage 1/3] Checking MD5 hashes against posts_cache.db and Shimmie2...")
-        with ThreadPoolExecutor(max_workers=args.threads) as pool:
-            md5_list = list(
-                tqdm.tqdm(
-                    pool.map(extract_or_compute_md5, candidates),
-                    total=len(candidates),
-                    desc="Extracting MD5s",
-                    leave=False,
-                )
+        if ignore_existing:
+            print(
+                f"[Stage 1/3] Bypassed (--ignore-existing): all {len(candidates):,} files advancing to Stage 2."
             )
+            stage2_candidates = list(candidates)
+        else:
+            print("[Stage 1/3] Checking MD5 hashes against posts_cache.db and Shimmie2...")
+            with ThreadPoolExecutor(max_workers=args.threads) as pool:
+                md5_list = list(
+                    tqdm.tqdm(
+                        pool.map(extract_or_compute_md5, candidates),
+                        total=len(candidates),
+                        desc="Extracting MD5s",
+                        leave=False,
+                    )
+                )
 
-        db_config = get_shimmie_db_credentials(args.spath) if getattr(args, "spath", None) else None
-        known_hashes = get_existing_shimmie_hashes(md5_list, db_config) | _get_cached_tagged_hashes(
-            md5_list, CACHE_PATH
-        )
+            db_config = (
+                get_shimmie_db_credentials(args.spath) if getattr(args, "spath", None) else None
+            )
+            known_hashes = get_existing_shimmie_hashes(
+                md5_list, db_config
+            ) | _get_cached_tagged_hashes(md5_list, CACHE_PATH)
 
-        stage2_candidates: list[Path] = []
-        for f_path, md5 in zip(candidates, md5_list, strict=True):
-            if md5 in known_hashes:
-                kept_stage1 += 1
-            else:
-                stage2_candidates.append(f_path)
+            stage2_candidates = []
+            for f_path, md5 in zip(candidates, md5_list, strict=True):
+                if md5 in known_hashes:
+                    kept_stage1 += 1
+                else:
+                    stage2_candidates.append(f_path)
 
-        print(
-            f"  -> Stage 1 complete: {kept_stage1:,} known MD5s kept in-place, {len(stage2_candidates):,} unknown files advancing to Stage 2."
-        )
+            print(
+                f"  -> Stage 1 complete: {kept_stage1:,} known MD5s kept in-place, {len(stage2_candidates):,} unknown files advancing to Stage 2."
+            )
 
         # --- Stage 2: Single-Open Header Geometry, Fixed Resolution & Camera EXIF ---
         stage3_candidates: list[Path] = []
@@ -1558,7 +1604,15 @@ def run_triage(args) -> None:
                     s2_iter = pool.map(
                         lambda f: (
                             f,
-                            *_evaluate_stage2_file(f, args.min_size, args.max_ratio, reso_fluff),
+                            *_evaluate_stage2_file(
+                                f,
+                                args.min_size,
+                                args.max_ratio,
+                                reso_fluff,
+                                thumb_fluff=thumb_fluff,
+                                min_long_side=min_long_side,
+                                reso_protect=reso_protect,
+                            ),
                         ),
                         stage2_candidates,
                     )

@@ -450,10 +450,22 @@ def _add_prep_paid_parser(subparsers) -> None:
         help="Scan and report anomalies without staging files or writing DB",
     )
     parser.add_argument(
+        "--start-files",
+        type=int,
+        default=1,
+        help="1-based file offset to start staging from (e.g., 100001 to redo a 3rd 50k run) (Default: 1)",
+    )
+    parser.add_argument(
         "--max-files",
         type=int,
         default=0,
-        help="Stop cleanly at an artist boundary after staging at least N files (Default: 0 = unlimited)",
+        help="Stop cleanly after staging N files, checkpointing partial artists safely (Default: 0 = unlimited)",
+    )
+    parser.add_argument(
+        "--start-artists",
+        type=int,
+        default=1,
+        help="1-based artist folder offset to start from (e.g., 11 to redo a 3rd 5-artist run) (Default: 1)",
     )
     parser.add_argument(
         "--max-artists",
@@ -585,6 +597,25 @@ def _add_triage_parser(subparsers) -> None:
         help='Comma-separated WxH resolutions to flag as fluff in Stage 2 (e.g., "640x360,900x506,640x826")',
     )
     parser.add_argument(
+        "--reso-protect",
+        default="",
+        help='Comma-separated exact WxH resolutions (no variance) protected from Stage 2 resolution/geometry fluff rules (e.g., "800x600,640x480")',
+    )
+    parser.add_argument(
+        "--thumb-fluff",
+        nargs="?",
+        const="800",
+        default="",
+        metavar="PX",
+        help='Flag images whose longest side matches these px caps (Default when bare: 800; e.g., "600,800")',
+    )
+    parser.add_argument(
+        "--min-long-side",
+        type=int,
+        default=0,
+        help="Minimum longest side in pixels for images; flags smaller previews as fluff (Default: 0 = off)",
+    )
+    parser.add_argument(
         "--model",
         choices=["vit", "vit-large", "swinv2", "convnext", "eva02"],
         default="eva02",
@@ -659,6 +690,11 @@ def _add_triage_parser(subparsers) -> None:
         "--dedup-downscales",
         action="store_true",
         help="Route verified downscaled duplicates (same artist, matching ratio & dHash, >=1.25x larger copy exists) to -fluff",
+    )
+    parser.add_argument(
+        "--ignore-existing",
+        action="store_true",
+        help="Bypass Stage 1 MD5 checks (Postgres & posts_cache.db) and force Stage 2/3 triage + sidecars on all files",
     )
     _add_xattr_args(parser)
 
