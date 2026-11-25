@@ -43,12 +43,32 @@ ARCHIVE_EXTS = {
     ".cbz",
     ".cbr",
 }
-KNOWN_PLATFORMS = {"fanbox", "fantia", "patreon", "gumroad", "subscribestar", "boosty", "pixiv"}
+KNOWN_PLATFORMS = {
+    "fanbox",
+    "fantia",
+    "patreon",
+    "gumroad",
+    "subscribestar",
+    "boosty",
+    "pixiv",
+    "twitter",
+    "x",
+    "bluesky",
+    "misskey",
+    "pawoo",
+    "baraag",
+    "skeb",
+    "booth",
+}
+MONOTONIC_ID_PLATFORMS = {"fanbox", "fantia", "patreon", "pixiv", "skeb", "booth", "subscribestar"}
+TWITTER_EPOCH_MS = 1288834974657
 _SEVEN_ZIP_BIN = shutil.which("7z") or shutil.which("7zz")
 
 ARTIST_ID_SUFFIX_RE = re.compile(r"^(?P<name>.+?)(?:[\s_]+)\((?P<cid>\d+)\)$")
-POST_DIR_ID_RE = re.compile(r"^(\d{4,12})(?:[_\s-]|$)")
-FILENAME_POST_PAGE_RE = re.compile(r"^(\d{4,12})(?:[_-](?:p)?(\d{1,4}))?(?:[_\s.-]|$)")
+POST_DIR_ID_RE = re.compile(r"^(\d{4,20})(?:[_\s-]|$)")
+FILENAME_POST_PAGE_RE = re.compile(r"^(\d{4,20})(?:[_-](?:p)?(\d{1,4}))?(?:[_\s.-]|$)")
+PIXIV_FILENAME_ID_RE = re.compile(r"(?:^|[_-])(\d{5,12})_p(\d{1,4})(?:[_.-]|$)", re.IGNORECASE)
+TWITTER_SNOWFLAKE_RE = re.compile(r"(?:^|[^0-9a-fA-F])(\d{17,20})(?:[^0-9a-fA-F]|$)")
 LEADING_NUM_RE = re.compile(r"^(\d{1,5})(?:[_\s.-]|$)")
 PAGE_TOKEN_RE = re.compile(r"(?:^|[_-])p?(\d{1,4})(?:[_.-]|$)", re.IGNORECASE)
 NATURAL_SPLIT_RE = re.compile(r"(\d+)")
@@ -76,6 +96,7 @@ class ParsedPostMeta:
     public_id: str = ""
     artist_name: str = ""
     published_ts: float | None = None
+    published_is_fallback: bool = False
     cover_stems: set[str] = field(default_factory=set)
     manifest: list[ManifestSlot] = field(default_factory=list)
     extra_anchors: list[tuple[str, int, float]] = field(default_factory=list)
@@ -120,6 +141,7 @@ class StagedRecord:
     source_url: str
     is_thumbnail: bool
     extra_tags: list[str]
+    bucket: str = "paid_reward"
 
 
 def init_timeline_db(db_path: Path = TIMELINE_DB_PATH) -> None:
@@ -138,7 +160,8 @@ def init_timeline_db(db_path: Path = TIMELINE_DB_PATH) -> None:
         """)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS timeline_items (
-                md5 TEXT PRIMARY KEY,
+                md5 TEXT NOT NULL,
+                bucket TEXT NOT NULL DEFAULT 'paid_reward',
                 artist TEXT NOT NULL,
                 platform TEXT NOT NULL,
                 post_id TEXT NOT NULL,
@@ -148,12 +171,47 @@ def init_timeline_db(db_path: Path = TIMELINE_DB_PATH) -> None:
                 page_index INTEGER NOT NULL,
                 source_url TEXT NOT NULL,
                 is_thumbnail INTEGER NOT NULL DEFAULT 0,
-                extra_tags TEXT NOT NULL DEFAULT ''
+                extra_tags TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (md5, bucket)
             )
         """)
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(timeline_items)")}
+        if "bucket" not in cols:
+            print("[INFO] Migrating timeline_index.db to multi-bucket schema (PRIMARY KEY (md5, bucket))...")
+            conn.execute("""
+                CREATE TABLE timeline_items_v2 (
+                    md5 TEXT NOT NULL,
+                    bucket TEXT NOT NULL DEFAULT 'paid_reward',
+                    artist TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    post_id TEXT NOT NULL,
+                    post_id_num INTEGER NOT NULL,
+                    published_ts REAL NOT NULL,
+                    date_source TEXT NOT NULL,
+                    page_index INTEGER NOT NULL,
+                    source_url TEXT NOT NULL,
+                    is_thumbnail INTEGER NOT NULL DEFAULT 0,
+                    extra_tags TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (md5, bucket)
+                )
+            """)
+            conn.execute("""
+                INSERT INTO timeline_items_v2 (
+                    md5, bucket, artist, platform, post_id, post_id_num, published_ts,
+                    date_source, page_index, source_url, is_thumbnail, extra_tags
+                )
+                SELECT
+                    md5, 'paid_reward', artist, platform, post_id, post_id_num, published_ts,
+                    date_source, page_index, source_url, is_thumbnail, extra_tags
+                FROM timeline_items
+            """)
+            conn.execute("DROP TABLE timeline_items")
+            conn.execute("ALTER TABLE timeline_items_v2 RENAME TO timeline_items")
+            conn.execute("DROP INDEX IF EXISTS idx_timeline_sort")
+
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_timeline_sort "
-            "ON timeline_items(artist, published_ts, post_id_num, page_index)"
+            "ON timeline_items(bucket, artist, published_ts, post_id_num, page_index)"
         )
 
 
@@ -278,7 +336,10 @@ def _parse_kemono_metadata(data: dict[str, Any]) -> ParsedPostMeta:
     creator_id = str(data.get("user") or profile.get("id") or "").strip()
     public_id = str(profile.get("public_id") or "").strip()
     artist_name = public_id or str(data.get("username") or profile.get("name") or "").strip()
-    published_ts = _parse_timestamp(data.get("published") or data.get("date") or data.get("added"))
+    exact_pub = _parse_timestamp(data.get("published") or data.get("date"))
+    added_ts = _parse_timestamp(data.get("added")) if exact_pub is None else None
+    published_ts = exact_pub if exact_pub is not None else added_ts
+    published_is_fallback = exact_pub is None and added_ts is not None
 
     manifest: list[ManifestSlot] = []
     raw_entries: list[dict[str, Any]] = []
@@ -322,6 +383,7 @@ def _parse_kemono_metadata(data: dict[str, Any]) -> ParsedPostMeta:
         public_id=public_id,
         artist_name=artist_name,
         published_ts=published_ts,
+        published_is_fallback=published_is_fallback,
         manifest=manifest,
     )
 
@@ -645,14 +707,13 @@ def _scan_artist_unit(
             )
         )
 
-    # 3. Flat media directly inside artist_dir (e.g. Paid/Chr/4285616_02 - Juju.png)
+    # 3. Flat media directly inside artist_dir (e.g. Paid/Chr/4285616_02.png, twitter/artist/183948..._1.jpg)
     if flat_media:
         flat_media.sort(key=_natural_sort_key)
         by_post: dict[str, list[Path]] = defaultdict(list)
         for f in flat_media:
-            m = FILENAME_POST_PAGE_RE.match(f.stem)
-            pid = m.group(1) if m else f.stem
-            by_post[pid].append(f)
+            pid = _extract_filename_post_id(f.stem, base_platform)
+            by_post[pid or f.stem].append(f)
 
         for pid, f_list in sorted(by_post.items()):
             groups.append(
@@ -679,15 +740,42 @@ def _load_anchors(conn: sqlite3.Connection) -> dict[str, list[tuple[int, float]]
     return by_platform
 
 
+def _extract_filename_post_id(stem: str, platform: str) -> str:
+    """Extracts a numeric post ID from flat filenames (Twitter Snowflakes, Pixiv _pN, or leading IDs)."""
+    if platform in {"twitter", "x"} and (m := TWITTER_SNOWFLAKE_RE.search(stem)):
+        return m.group(1)
+    if m := PIXIV_FILENAME_ID_RE.search(stem):
+        return m.group(1)
+    if m := FILENAME_POST_PAGE_RE.match(stem):
+        return m.group(1)
+    return ""
+
+
+def _decode_twitter_snowflake(pid: int) -> float | None:
+    """Decodes an exact UTC timestamp from a Twitter/X Snowflake ID (>= Nov 2010)."""
+    if pid < (1 << 22):
+        return None
+    ts = ((pid >> 22) + TWITTER_EPOCH_MS) / 1000.0
+    now_ts = datetime.now(timezone.utc).timestamp() + 86400.0
+    if 1288834974.0 <= ts <= now_ts:
+        return ts
+    return None
+
+
 def _upsert_group_anchors(
     conn: sqlite3.Connection,
     groups: list[PostGroup],
     anchors_by_platform: dict[str, list[tuple[int, float]]],
 ) -> None:
-    """Upserts new anchors from an artist's groups and keeps in-memory anchor lists sorted."""
+    """Upserts exact published anchors from an artist's groups and keeps in-memory anchor lists sorted."""
     new_anchors: list[tuple[str, int, float]] = []
     for g in groups:
-        if g.platform and g.post_id.isdigit() and g.meta.published_ts is not None:
+        if (
+            g.platform
+            and g.post_id.isdigit()
+            and g.meta.published_ts is not None
+            and not g.meta.published_is_fallback
+        ):
             new_anchors.append((g.platform, int(g.post_id), g.meta.published_ts))
         new_anchors.extend(g.meta.extra_anchors)
 
@@ -716,9 +804,16 @@ def _resolve_post_timestamp(
     group: PostGroup,
     anchors_by_platform: dict[str, list[tuple[int, float]]],
 ) -> tuple[float, str]:
-    """Returns (utc_timestamp, date_source) using JSON exact date, anchor interpolation, or mtime."""
-    if group.meta.published_ts is not None:
+    """Returns (utc_timestamp, date_source) using JSON exact date, Snowflake, monotonic anchors, or post_id."""
+    if group.meta.published_ts is not None and not group.meta.published_is_fallback:
         return group.meta.published_ts, "json"
+
+    if (
+        group.platform in {"twitter", "x"}
+        and group.post_id.isdigit()
+        and (snow_ts := _decode_twitter_snowflake(int(group.post_id)))
+    ):
+        return snow_ts, "snowflake"
 
     if group.platform and group.post_id.isdigit():
         pid = int(group.post_id)
@@ -738,20 +833,36 @@ def _resolve_post_timestamp(
             if 0 < lo_idx < len(anchors):
                 id_lo, ts_lo = anchors[lo_idx - 1]
                 id_hi, ts_hi = anchors[lo_idx]
-                ratio = (pid - id_lo) / (id_hi - id_lo)
-                return ts_lo + (ts_hi - ts_lo) * ratio, "interpolated"
+                if ts_hi >= ts_lo:
+                    ratio = (pid - id_lo) / (id_hi - id_lo)
+                    return ts_lo + (ts_hi - ts_lo) * ratio, "interpolated"
+                # Inverted anchor pair (draft/edited post): clamp so post_id_num preserves forward order
+                return min(ts_lo, ts_hi), "anchor_clamped"
 
             nearest_id, nearest_ts = anchors[0] if lo_idx == 0 else anchors[-1]
             if len(anchors) >= 2:
-                a_id, a_ts = anchors[0] if lo_idx == 0 else anchors[-2]
-                b_id, b_ts = anchors[1] if lo_idx == 0 else anchors[-1]
-                if b_id != a_id:
-                    rate = (b_ts - a_ts) / (b_id - a_id)
+                if lo_idx == 0:
+                    a_id, a_ts = anchors[0]
+                    b_id, b_ts = anchors[min(len(anchors) - 1, 25)]
+                else:
+                    a_id, a_ts = anchors[max(0, len(anchors) - 26)]
+                    b_id, b_ts = anchors[-1]
+                rate = (b_ts - a_ts) / (b_id - a_id) if b_id > a_id else 0.0
+                if rate <= 0.0 and anchors[-1][0] > anchors[0][0]:
+                    rate = (anchors[-1][1] - anchors[0][1]) / (anchors[-1][0] - anchors[0][0])
+                if rate > 0.0:
                     est = nearest_ts + (pid - nearest_id) * rate
                     return max(
                         0.0, min(est, datetime.now(timezone.utc).timestamp())
                     ), "extrapolated"
             return nearest_ts, "anchor_nearest"
+
+        if group.platform in MONOTONIC_ID_PLATFORMS:
+            # Avoid download-order mtime (which reverses newest-first scrapes); sort cleanly by post_id_num
+            return 0.0, "post_id_only"
+
+    if group.meta.published_ts is not None:
+        return group.meta.published_ts, "json_added"
 
     sample_files = group.main_files or group.thumb_files
     if sample_files:
@@ -777,6 +888,8 @@ def _build_source_url(group: PostGroup) -> str:
         return f"https://www.patreon.com/posts/{pid}"
     if plat == "pixiv":
         return f"https://www.pixiv.net/en/artworks/{pid}"
+    if plat in {"twitter", "x"} and pid.isdigit():
+        return f"https://x.com/i/web/status/{pid}"
     if group.creator_id:
         return f"https://pawchive.pw/{plat}/user/{group.creator_id}/post/{pid}"
     return ""
@@ -1007,6 +1120,8 @@ def _resolve_page_index(
             if stem_lower == slot.stem or (slot.item_id and stem_lower == slot.item_id):
                 return slot.index
 
+    if m := PIXIV_FILENAME_ID_RE.search(file_path.stem):
+        return int(m.group(2))
     if (m := FILENAME_POST_PAGE_RE.match(file_path.stem)) and m.group(2):
         return int(m.group(2))
     if (m := LEADING_NUM_RE.match(file_path.stem)) and (
@@ -1094,20 +1209,24 @@ def _commit_artist_records(
         timeline_conn.executemany(
             """
             INSERT INTO timeline_items (
-                md5, artist, platform, post_id, post_id_num, published_ts,
+                md5, bucket, artist, platform, post_id, post_id_num, published_ts,
                 date_source, page_index, source_url, is_thumbnail, extra_tags
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(md5) DO UPDATE SET
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(md5, bucket) DO UPDATE SET
                 artist = excluded.artist,
                 platform = excluded.platform,
                 post_id = excluded.post_id,
                 post_id_num = excluded.post_id_num,
                 published_ts = CASE
-                    WHEN excluded.date_source = 'json' THEN excluded.published_ts
+                    WHEN excluded.date_source IN ('json', 'snowflake', 'anchor_exact')
+                      OR timeline_items.date_source NOT IN ('json', 'snowflake', 'anchor_exact')
+                    THEN excluded.published_ts
                     ELSE timeline_items.published_ts
                 END,
                 date_source = CASE
-                    WHEN excluded.date_source = 'json' THEN excluded.date_source
+                    WHEN excluded.date_source IN ('json', 'snowflake', 'anchor_exact')
+                      OR timeline_items.date_source NOT IN ('json', 'snowflake', 'anchor_exact')
+                    THEN excluded.date_source
                     ELSE timeline_items.date_source
                 END,
                 page_index = excluded.page_index,
@@ -1118,6 +1237,7 @@ def _commit_artist_records(
             [
                 (
                     r.md5,
+                    r.bucket,
                     r.artist,
                     r.platform,
                     r.post_id,
@@ -1210,9 +1330,11 @@ def _commit_artist_records(
 
 
 def _stamp_existing_staging_sidecars(
-    out_dir: Path, state_db_path: Path = STAGING_STATE_DB_PATH
+    out_dir: Path,
+    state_db_path: Path = STAGING_STATE_DB_PATH,
+    extra_pretags: list[str] | None = None,
 ) -> None:
-    """Merges staging_state.db metadata tags into surviving staged files after triage/auto-tag."""
+    """Merges staging_state.db metadata tags (plus any explicit --pretags) into surviving staged files."""
     if not state_db_path.is_file():
         print(f"[ERROR] Staging state DB not found: {state_db_path}")
         return
@@ -1221,6 +1343,7 @@ def _stamp_existing_staging_sidecars(
     out_resolved = str(out_resolved_path)
     stamped = 0
     tracked_paths: set[str] = set()
+    extra_list = [t.strip().lower() for t in (extra_pretags or ()) if t.strip()]
     with sqlite3.connect(state_db_path) as conn:
         cur = conn.execute(
             "SELECT staged_path, artist, source_url, extra_tags "
@@ -1236,9 +1359,14 @@ def _stamp_existing_staging_sidecars(
                 if not staged_file.is_file():
                     continue
                 tags = [t.strip() for t in extra_csv.split(",") if t.strip()]
-                if artist and f"artist:{artist}" not in tags:
+                lower_seen = {t.lower() for t in tags}
+                for et in extra_list:
+                    if et not in lower_seen:
+                        tags.append(et)
+                        lower_seen.add(et)
+                if artist and f"artist:{artist}" not in lower_seen:
                     tags.append(f"artist:{artist}")
-                if source_url and f"source:{source_url}" not in tags:
+                if source_url and f"source:{source_url}" not in lower_seen:
                     tags.append(f"source:{source_url}")
                 if _merge_sidecar_tags(staged_file, tags):
                     stamped += 1
@@ -1266,8 +1394,16 @@ def run_prep_paid(args) -> None:
     init_timeline_db(TIMELINE_DB_PATH)
     init_staging_state_db(STAGING_STATE_DB_PATH)
 
+    raw_pretags = getattr(args, "pretags", None)
     if getattr(args, "stamp_sidecars", False):
-        _stamp_existing_staging_sidecars(out_dir, STAGING_STATE_DB_PATH)
+        stamp_extra = (
+            [t.strip().lower() for t in raw_pretags.split(",") if t.strip()]
+            if raw_pretags is not None
+            else None
+        )
+        _stamp_existing_staging_sidecars(
+            out_dir, STAGING_STATE_DB_PATH, extra_pretags=stamp_extra
+        )
         return
 
     if not getattr(args, "path", None):
@@ -1281,6 +1417,8 @@ def run_prep_paid(args) -> None:
 
     mappings = load_mappings()
     default_platform = (getattr(args, "platform", "") or "").strip().lower()
+    if default_platform == "x":
+        default_platform = "twitter"
     artist_override = getattr(args, "artist", None)
     thumb_tag = (getattr(args, "thumb_tag", "thumbnail_only") or "thumbnail_only").strip().lower()
     start_files = max(1, int(getattr(args, "start_files", 1) or 1))
@@ -1290,9 +1428,25 @@ def run_prep_paid(args) -> None:
     rescan = bool(getattr(args, "rescan", False))
     explicit_slice = start_files > 1 or start_artists > 1
 
-    base_pretags = [t.strip().lower() for t in (args.pretags or "").split(",") if t.strip()]
-    if "paid_reward" not in base_pretags:
-        base_pretags.insert(0, "paid_reward")
+    if raw_pretags is None:
+        base_pretags = ["paid_reward"]
+    else:
+        base_pretags = [t.strip().lower() for t in raw_pretags.split(",") if t.strip()]
+
+    bucket_name = (
+        base_pretags[0]
+        if base_pretags
+        else (default_platform or _detect_platform_from_path(src_root) or "untagged")
+    )
+    bucket_stem = bucket_name.split(":", 1)[-1]
+    if not default_platform and bucket_stem in KNOWN_PLATFORMS:
+        default_platform = "twitter" if bucket_stem == "x" else bucket_stem
+    fallback_plat_label = (
+        "paid"
+        if bucket_name == "paid_reward"
+        else (re.sub(r"[^a-z0-9_-]+", "_", bucket_stem).strip("_") or "media")
+    )
+    print(f"[INFO] Staging bucket: '{bucket_name}' | Pretags: {', '.join(base_pretags) or '(none)'}")
 
     print(f"[*] Listing artist units under {src_root}...")
     artist_units = _discover_artist_units(src_root, artist_override)
@@ -1507,8 +1661,9 @@ def run_prep_paid(args) -> None:
                         prev_timeline_md5s = {
                             row[0].lower()
                             for row in timeline_conn.execute(
-                                f"SELECT md5 FROM timeline_items WHERE artist IN ({placeholders})",
-                                tuple(unit_slugs),
+                                f"SELECT md5 FROM timeline_items "
+                                f"WHERE bucket = ? AND artist IN ({placeholders})",
+                                (bucket_name, *unit_slugs),
                             )
                         }
 
@@ -1541,7 +1696,7 @@ def run_prep_paid(args) -> None:
                         artist_slug = _clean_artist_slug(group.artist_raw, mappings.artist)
                         pub_ts, date_src = _resolve_post_timestamp(group, anchors)
                         source_url = _build_source_url(group)
-                        plat_label = group.platform or "paid"
+                        plat_label = group.platform or fallback_plat_label
                         pid_num = int(group.post_id) if group.post_id.isdigit() else 0
                         pid_pad = f"{pid_num:010d}" if pid_num else "0000000000"
 
@@ -1643,6 +1798,7 @@ def run_prep_paid(args) -> None:
                                     source_url=source_url,
                                     is_thumbnail=True,
                                     extra_tags=[],
+                                    bucket=bucket_name,
                                 )
                             )
 
@@ -1758,6 +1914,7 @@ def run_prep_paid(args) -> None:
                                         source_url=source_url,
                                         is_thumbnail=is_thumb,
                                         extra_tags=[],
+                                        bucket=bucket_name,
                                     )
                                 )
                                 continue
@@ -1804,6 +1961,7 @@ def run_prep_paid(args) -> None:
                                     source_url=source_url,
                                     is_thumbnail=is_thumb,
                                     extra_tags=extra_tags,
+                                    bucket=bucket_name,
                                 )
                             )
                             total_staged += 1

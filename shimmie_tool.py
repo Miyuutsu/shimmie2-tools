@@ -410,13 +410,15 @@ def _add_prep_paid_parser(subparsers) -> None:
     parser.add_argument(
         "--platform",
         default="",
-        help="Fallback platform for flat folders without path/JSON markers (e.g., fanbox, fantia, patreon)",
+        help="Fallback platform for flat folders without path/JSON markers (e.g., fanbox, fantia, patreon, twitter, pixiv)",
     )
     parser.add_argument("--artist", help="Override artist tag name for this run")
     parser.add_argument(
+        "--pretag",
         "--pretags",
-        default="paid_reward",
-        help="Comma-separated pretags to attach (Default: paid_reward)",
+        dest="pretags",
+        default=None,
+        help='Comma-separated pretags/bucket to attach (Default when staging: paid_reward; e.g., "twitter", "pixiv", or "" for none)',
     )
     parser.add_argument(
         "--thumb-tag",
@@ -437,7 +439,7 @@ def _add_prep_paid_parser(subparsers) -> None:
     parser.add_argument(
         "--stamp-sidecars",
         action="store_true",
-        help="After triage/auto-tag, append indexed artist/source/paid_reward tags to surviving staged sidecars",
+        help="After triage/auto-tag, append indexed artist/source/pretags (plus any explicit --pretags) to surviving staged sidecars",
     )
     parser.add_argument(
         "--promote-archive-thumbs",
@@ -512,9 +514,16 @@ def _add_sync_pools_parser(subparsers) -> None:
     )
     parser.add_argument("--artist", help="Only sync the pool for a single artist")
     parser.add_argument(
+        "--tag",
+        "--bucket",
+        dest="tag",
+        default="paid_reward",
+        help='Timeline tag/bucket to sync into pools (e.g., paid_reward, twitter, pixiv, or "all") (Default: paid_reward)',
+    )
+    parser.add_argument(
         "--title-template",
-        default="{artist} - Paid Rewards",
-        help='Pool title format string (Default: "{artist} - Paid Rewards")',
+        default=None,
+        help='Pool title format string using {artist}, {tag}, {tag_title} (Defaults to "{artist} - Paid Rewards" for paid_reward, else "{artist} - {tag_title}")',
     )
     parser.add_argument(
         "--public", action="store_true", help="Mark newly created pools as publicly editable"
