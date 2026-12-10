@@ -72,36 +72,72 @@ def run_sync_pools(args) -> None:
     tag_filter = (getattr(args, "tag", "paid_reward") or "paid_reward").strip().lower()
     tag_title = _format_tag_title(tag_filter)
 
+    live_artist_md5s: list[str] = []
+    if artist_filter:
+        with psycopg2.connect(**db_config) as lookup_conn, lookup_conn.cursor() as lookup_cur:
+            lookup_cur.execute(
+                """
+                SELECT i.hash
+                FROM tags t
+                JOIN image_tags it ON it.tag_id = t.id
+                JOIN images i ON i.id = it.image_id
+                WHERE t.tag = %s
+                """,
+                (f"artist:{artist_filter}",),
+            )
+            live_artist_md5s = [r[0].strip().lower() for r in lookup_cur.fetchall() if r[0]]
+
     with sqlite3.connect(TIMELINE_DB_PATH) as sconn:
         cols = {row[1] for row in sconn.execute("PRAGMA table_info(timeline_items)")}
         has_bucket = "bucket" in cols
 
-        where_clauses: list[str] = []
-        params: list[str] = []
-        if artist_filter:
-            where_clauses.append("LOWER(artist) = ?")
-            params.append(artist_filter)
+        tag_clause = ""
+        tag_params: list[str] = []
         if tag_filter != "all":
             if has_bucket:
-                where_clauses.append(
-                    "(LOWER(bucket) = ? OR (',' || LOWER(extra_tags) || ',') LIKE ? OR LOWER(platform) = ?)"
-                )
-                params.extend((tag_filter, f"%,{tag_filter},%", tag_filter))
+                tag_clause = "(LOWER(bucket) = ? OR (',' || LOWER(extra_tags) || ',') LIKE ? OR LOWER(platform) = ?)"
+                tag_params.extend((tag_filter, f"%,{tag_filter},%", tag_filter))
             else:
-                where_clauses.append(
-                    "((',' || LOWER(extra_tags) || ',') LIKE ? OR LOWER(platform) = ?)"
-                )
-                params.extend((f"%,{tag_filter},%", tag_filter))
+                tag_clause = "((',' || LOWER(extra_tags) || ',') LIKE ? OR LOWER(platform) = ?)"
+                tag_params.extend((f"%,{tag_filter},%", tag_filter))
 
-        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-        rows = sconn.execute(
-            f"""
-            SELECT md5, artist, platform, post_id_num, published_ts, page_index, date_source
-            FROM timeline_items
-            {where_sql}
-            """,
-            tuple(params),
-        ).fetchall()
+        rows = []
+        if artist_filter:
+            artist_where = f"LOWER(artist) = ?{' AND ' + tag_clause if tag_clause else ''}"
+            rows.extend(
+                sconn.execute(
+                    f"""
+                    SELECT md5, artist, platform, post_id_num, published_ts, page_index, date_source
+                    FROM timeline_items
+                    WHERE {artist_where}
+                    """,
+                    (artist_filter, *tag_params),
+                ).fetchall()
+            )
+            for idx in range(0, len(live_artist_md5s), 900):
+                chunk = live_artist_md5s[idx : idx + 900]
+                placeholders = ",".join(["?"] * len(chunk))
+                md5_where = f"md5 IN ({placeholders}){' AND ' + tag_clause if tag_clause else ''}"
+                rows.extend(
+                    sconn.execute(
+                        f"""
+                        SELECT md5, artist, platform, post_id_num, published_ts, page_index, date_source
+                        FROM timeline_items
+                        WHERE {md5_where}
+                        """,
+                        (*chunk, *tag_params),
+                    ).fetchall()
+                )
+        else:
+            where_sql = f"WHERE {tag_clause}" if tag_clause else ""
+            rows = sconn.execute(
+                f"""
+                SELECT md5, artist, platform, post_id_num, published_ts, page_index, date_source
+                FROM timeline_items
+                {where_sql}
+                """,
+                tuple(tag_params),
+            ).fetchall()
 
     if not rows:
         print(
@@ -189,7 +225,11 @@ def run_sync_pools(args) -> None:
         title_fmt = (
             args.title_template
             if getattr(args, "title_template", None)
-            else ("{artist} - Paid Rewards" if tag_filter == "paid_reward" else "{artist} - {tag_title}")
+            else (
+                "{artist} - Paid Rewards"
+                if tag_filter == "paid_reward"
+                else "{artist} - {tag_title}"
+            )
         )
         reverse_order = bool(getattr(args, "desc", False))
         is_public = bool(getattr(args, "public", False))

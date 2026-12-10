@@ -9,6 +9,7 @@ database/danbooru_wiki_cache.db*
 database/posts_cache.db*
 database/staging_state.db*
 database/timeline_index.db*
+database/triage_db_state.db*
 
 # Logs and backup snapshots
 *.bak

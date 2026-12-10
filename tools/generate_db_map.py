@@ -21,7 +21,7 @@ from functions.tags_mining import (
     fetch_global_context,
 )
 
-IGNORED_META_PREFIXES = ("booru:", "tagai:", "source:", "site:")
+IGNORED_META_PREFIXES = ("booru:", "tagai:", "triage:", "source:", "site:")
 PUNCT_NORM_RE = re.compile(r"[_()-]")
 
 

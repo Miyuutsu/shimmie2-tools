@@ -14,7 +14,7 @@ from pathlib import Path
 import orjson
 import psycopg2
 
-from functions.common import STAGING_STATE_DB_PATH
+from functions.common import STAGING_STATE_DB_PATH, abs_no_follow
 from functions.db_cache import get_shimmie_db_credentials
 
 
@@ -119,10 +119,14 @@ def _run_move_or_dry_run(args, apply: bool) -> None:
                         skipped_unimported += 1
                         continue
 
-                    try:
-                        rel = orig.resolve().relative_to(source_root)
-                    except ValueError:
-                        rel = Path(orig.name)
+                    orig_abs = abs_no_follow(orig)
+                    if orig_abs.is_relative_to(source_root):
+                        rel = orig_abs.relative_to(source_root)
+                    else:
+                        try:
+                            rel = orig.resolve().relative_to(source_root)
+                        except ValueError:
+                            rel = Path(orig.name)
                     dest = review_dir / rel
                     ready_count += 1
 

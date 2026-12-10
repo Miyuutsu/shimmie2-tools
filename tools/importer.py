@@ -250,7 +250,7 @@ def _stage_new_file_and_thumb(
 
 def _clean_merged_tags(existing_tags: set[str], incoming_tags: list[str]) -> list[str]:
     """Merges incoming tags with existing DB tags, removing resolved tagme and redundant tagai:/unprefixed tags."""
-    combined = (existing_tags | set(incoming_tags)) - {
+    combined = ({t[:255] for t in existing_tags if t} | {t[:255] for t in incoming_tags if t}) - {
         "tagme",
         "artist:tagme",
         "character:tagme",
@@ -264,7 +264,7 @@ def _clean_merged_tags(existing_tags: set[str], incoming_tags: list[str]) -> lis
     for t in combined:
         if t.startswith("tagai:"):
             continue
-        if not t.startswith(("booru:", "source:", "rating:")):
+        if not t.startswith(("booru:", "triage:", "source:", "rating:")):
             real_bases.add(t)
             if is_recognized_prefix(t):
                 base_val = t.split(":", 1)[1]
@@ -664,7 +664,17 @@ def run_import_csv(args) -> None:
                     continue
 
                 raw_tags = row[1] if len(row) > 1 else ""
-                tags = [t.strip() for t in raw_tags.replace(",", " ").split() if t.strip()]
+                tags: list[str] = []
+                for token in raw_tags.split():
+                    clean = token.strip(",")
+                    if not clean:
+                        continue
+                    if clean.lower().startswith(("source:", "http://", "https://")):
+                        tags.append(clean)
+                    elif "," in clean:
+                        tags.extend(p.strip() for p in clean.split(",") if p.strip())
+                    else:
+                        tags.append(clean)
                 source = row[2].strip() if len(row) > 2 else ""
                 rating = row[3].strip() if len(row) > 3 and row[3].strip() else "?"
                 thumb_str = row[4].strip() if len(row) > 4 else ""

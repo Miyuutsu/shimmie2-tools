@@ -177,7 +177,9 @@ def init_timeline_db(db_path: Path = TIMELINE_DB_PATH) -> None:
         """)
         cols = {row[1] for row in conn.execute("PRAGMA table_info(timeline_items)")}
         if "bucket" not in cols:
-            print("[INFO] Migrating timeline_index.db to multi-bucket schema (PRIMARY KEY (md5, bucket))...")
+            print(
+                "[INFO] Migrating timeline_index.db to multi-bucket schema (PRIMARY KEY (md5, bucket))..."
+            )
             conn.execute("""
                 CREATE TABLE timeline_items_v2 (
                     md5 TEXT NOT NULL,
@@ -1311,9 +1313,15 @@ def _commit_artist_records(
         )
 
     if mark_completed:
-        final_count = (
+        row = state_conn.execute(
+            "SELECT COUNT(DISTINCT original_path) FROM staged_files WHERE unit_path = ? AND staged_path != ''",
+            (unit_path,),
+        ).fetchone()
+        cumulative_count = int(row[0]) if row else 0
+        fallback_count = (
             completed_files_count if completed_files_count is not None else len(primary_records)
         )
+        final_count = max(cumulative_count, fallback_count)
         state_conn.execute(
             """
             INSERT INTO completed_units (unit_path, staging_dir, completed_at, files_count)
@@ -1401,9 +1409,7 @@ def run_prep_paid(args) -> None:
             if raw_pretags is not None
             else None
         )
-        _stamp_existing_staging_sidecars(
-            out_dir, STAGING_STATE_DB_PATH, extra_pretags=stamp_extra
-        )
+        _stamp_existing_staging_sidecars(out_dir, STAGING_STATE_DB_PATH, extra_pretags=stamp_extra)
         return
 
     if not getattr(args, "path", None):
@@ -1446,7 +1452,9 @@ def run_prep_paid(args) -> None:
         if bucket_name == "paid_reward"
         else (re.sub(r"[^a-z0-9_-]+", "_", bucket_stem).strip("_") or "media")
     )
-    print(f"[INFO] Staging bucket: '{bucket_name}' | Pretags: {', '.join(base_pretags) or '(none)'}")
+    print(
+        f"[INFO] Staging bucket: '{bucket_name}' | Pretags: {', '.join(base_pretags) or '(none)'}"
+    )
 
     print(f"[*] Listing artist units under {src_root}...")
     artist_units = _discover_artist_units(src_root, artist_override)
@@ -1674,6 +1682,7 @@ def run_prep_paid(args) -> None:
                 seen_md5: set[str] = set()
                 artist_bytes_read = 0
                 artist_staged_count = 0
+                artist_prev_skipped = 0
                 hit_max_files = False
                 skipped_in_artist = False
 
@@ -1737,9 +1746,7 @@ def run_prep_paid(args) -> None:
                             cover_stems = group.meta.cover_stems
                             fast_count = (
                                 sum(
-                                    1
-                                    for f in group.main_files
-                                    if f.stem.lower() not in cover_stems
+                                    1 for f in group.main_files if f.stem.lower() not in cover_stems
                                 )
                                 if group.main_files
                                 else (
@@ -1859,6 +1866,7 @@ def run_prep_paid(args) -> None:
                             orig_str = str(file_path)
                             if prev_staged_paths and orig_str in prev_staged_paths:
                                 total_prev_skipped += 1
+                                artist_prev_skipped += 1
                                 continue
                             need_sha = (
                                 has_manifest_hashes
@@ -1890,6 +1898,31 @@ def run_prep_paid(args) -> None:
 
                             if prev_timeline_md5s and md5 in prev_timeline_md5s:
                                 total_prev_skipped += 1
+                                artist_prev_skipped += 1
+                                total_dups += 1
+                                artist_records.append(
+                                    StagedRecord(
+                                        md5=md5,
+                                        original_path=orig_str,
+                                        staged_path="",
+                                        source_root=src_str,
+                                        staging_dir=out_str,
+                                        unit_path=unit_str,
+                                        file_size=st.st_size,
+                                        mtime_ns=st.st_mtime_ns,
+                                        artist=artist_slug,
+                                        platform=plat_label,
+                                        post_id=group.post_id,
+                                        post_id_num=pid_num,
+                                        published_ts=pub_ts,
+                                        date_source=date_src,
+                                        page_index=idx,
+                                        source_url=source_url,
+                                        is_thumbnail=is_thumb,
+                                        extra_tags=[],
+                                        bucket=bucket_name,
+                                    )
+                                )
                                 continue
 
                             if md5 in seen_md5:
@@ -2018,7 +2051,7 @@ def run_prep_paid(args) -> None:
                         unit_str,
                         out_str,
                         mark_completed=mark_done,
-                        completed_files_count=artist_staged_count,
+                        completed_files_count=artist_staged_count + artist_prev_skipped,
                     )
                     artist_records.clear()
                     artist_empty_posts.clear()

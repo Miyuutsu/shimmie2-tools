@@ -20,14 +20,22 @@ def _calculate_new_rating(
 ) -> str:
     """Calculates a single image's new rating from its non-AI, non-booru tags."""
     total_score = 0
+    real_tag_count = 0
+    has_tagme = False
+
     for tag in tags:
-        if not tag or tag.startswith(("booru:", "tagai:")):
+        if not tag or tag.startswith(("booru:", "tagai:", "triage:")):
             continue
 
+        tag_lower = tag.lower()
+        if tag_lower == "tagme":
+            has_tagme = True
+
+        real_tag_count += 1
         if is_recognized_prefix(tag):
             continue
 
-        weight = tag_rating_map.get(tag.lower())
+        weight = tag_rating_map.get(tag_lower)
         if weight is None:
             continue
         if weight == 1 and total_score == 0:
@@ -35,7 +43,11 @@ def _calculate_new_rating(
         elif weight > 1:
             total_score += weight
 
-    return rating_from_score(total_score, smax, qmax) if total_score > 0 else current_rating
+    if total_score <= 0:
+        return current_rating or "?"
+    if total_score <= smax and (has_tagme or real_tag_count < 15):
+        return current_rating or "?"
+    return rating_from_score(total_score, smax, qmax)
 
 
 def update_ratings(args) -> None:

@@ -95,7 +95,7 @@ SOURCE_ID_PREFIXES = {
     "f_id",
     "tweeter_id",
 }
-CORE_PASSTHROUGH_PREFIXES = {"character", "source", "booru", "tagai", "site", "studio"}
+CORE_PASSTHROUGH_PREFIXES = {"character", "source", "booru", "tagai", "triage", "site", "studio"}
 RECOGNIZED_PREFIXES = (
     STRIP_GENERAL_PREFIXES
     | SERIES_PREFIXES
@@ -291,11 +291,41 @@ FILENAME_SOURCE_PATTERNS = (
     (re.compile(r"konachan_(\d+)_"), "https://konachan.com/post/show/{}"),
     (re.compile(r"yandere_(\d+)_"), "https://yande.re/post/show/{}"),
     (
-        re.compile(r"(?:^|/)(\d{5,12})_(?:p?\d{1,3})(?:[_.\s-]|$)"),
+        re.compile(r"(?:^|[/\\])(\d{5,9})_p\d{1,3}(?:[_.\s-]|$)", re.IGNORECASE),
         "https://www.pixiv.net/en/artworks/{}",
     ),
-    (re.compile(r"pixiv_?(?:id_?)?(\d+)"), "https://www.pixiv.net/en/artworks/{}"),
+    (re.compile(r"pixiv_?(?:id_?)?(\d+)", re.IGNORECASE), "https://www.pixiv.net/en/artworks/{}"),
 )
+
+BARE_PIXIV_FILENAME_RE = re.compile(r"(?:^|[/\\])(\d{6,9})_\d{1,3}(?:[_.\s-]|$)")
+PATH_TOKEN_RE = re.compile(r"[a-z0-9]+")
+NON_PIXIV_PATH_HINTS = {
+    "baraag",
+    "bluesky",
+    "boosty",
+    "booth",
+    "danbooru",
+    "e621",
+    "fanbox",
+    "fantia",
+    "furaffinity",
+    "gelbooru",
+    "gumroad",
+    "inkbunny",
+    "kemono",
+    "konachan",
+    "misskey",
+    "paid",
+    "patreon",
+    "pawchive",
+    "pawoo",
+    "sankaku",
+    "skeb",
+    "subscribestar",
+    "twitter",
+    "x",
+    "yandere",
+}
 
 PIXIV_CDN_RE = re.compile(
     r"(?:i|img)\d{0,5}\.(?:pximg|pixiv)\.net/"
@@ -373,14 +403,44 @@ def get_source_score(url: str | None) -> tuple[int, int]:
     return (100, profile_penalty)
 
 
-def convert_filename_to_source(filename: str) -> str | None:
-    """Extracts canonical source URLs from standardized filename paths."""
+def looks_like_yyyymmdd(id_str: str) -> bool:
+    """Returns True if an 8-digit numeric string looks like a YYYYMMDD date stamp."""
+    if len(id_str) != 8 or not id_str.isdigit():
+        return False
+    year = int(id_str[0:4])
+    month = int(id_str[4:6])
+    day = int(id_str[6:8])
+    return 1990 <= year <= 2035 and 1 <= month <= 12 and 1 <= day <= 31
+
+
+def convert_filename_to_source(filename: str, *, allow_heuristic: bool = True) -> str | None:
+    """Extracts canonical source URLs from standardized filename paths.
+
+    Bare '<id>_<page>' filenames without '_p' are treated as authoritative only when 'pixiv'
+    appears in an ancestor directory; otherwise they are returned only when allow_heuristic=True
+    and no conflicting platform folder or YYYYMMDD date stamp is present.
+    """
     if not isinstance(filename, str):
         return None
 
     for pattern, url_fmt in FILENAME_SOURCE_PATTERNS:
         if match := pattern.search(filename):
             return url_fmt.format(*match.groups())
+
+    if match := BARE_PIXIV_FILENAME_RE.search(filename):
+        cand_id = match.group(1)
+        if looks_like_yyyymmdd(cand_id):
+            return None
+
+        norm_path = filename.replace("\\", "/")
+        dir_part = norm_path.rsplit("/", 1)[0].lower() if "/" in norm_path else ""
+        dir_tokens = set(PATH_TOKEN_RE.findall(dir_part))
+
+        if "pixiv" in dir_tokens:
+            return f"https://www.pixiv.net/en/artworks/{cand_id}"
+        if allow_heuristic and not (dir_tokens & NON_PIXIV_PATH_HINTS):
+            return f"https://www.pixiv.net/en/artworks/{cand_id}"
+
     return None
 
 
@@ -424,7 +484,9 @@ def resolve_best_source(
         elif str(post_source).strip():
             candidates.add(convert_cdn_url(str(post_source).strip()))
 
-    if filename is not None and (file_src := convert_filename_to_source(str(filename))):
+    if filename is not None and (
+        file_src := convert_filename_to_source(str(filename), allow_heuristic=False)
+    ):
         candidates.add(file_src)
 
     for extra in extra_sources:
@@ -432,6 +494,10 @@ def resolve_best_source(
             candidates.add(convert_cdn_url(extra.strip()))
 
     if not candidates:
+        if filename is not None and (
+            heuristic_src := convert_filename_to_source(str(filename), allow_heuristic=True)
+        ):
+            return heuristic_src
         return None
 
     return min(candidates, key=lambda u: (get_source_score(u), u))

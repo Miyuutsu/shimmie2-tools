@@ -47,7 +47,7 @@ Run `./shimmie_tool.py --help-all` for full options on every subcommand.
 ## 💿 Installation
 
 ```bash
-git clone [https://github.com/Miyuutsu/shimmie2-tools.git](https://github.com/Miyuutsu/shimmie2-tools.git)
+git clone https://github.com/Miyuutsu/shimmie2-tools.git
 cd shimmie2-tools
 uv venv venv
 source venv/bin/activate

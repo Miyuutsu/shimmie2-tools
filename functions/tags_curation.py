@@ -62,7 +62,7 @@ def calculate_rating(
     sidecar_ratings: list[str] = []
 
     for tag in tag_list:
-        if not tag or tag.startswith(("tagai:", "booru:")):
+        if not tag or tag.startswith(("tagai:", "booru:", "triage:")):
             continue
         if tag.lower() in {"rating:e", "rating:q", "rating:s"}:
             sidecar_ratings.append(tag.split(":", 1)[1].lower())
@@ -445,7 +445,7 @@ class TagCurationContext:
             inner_norms = self._normalize_single_token(inner_raw, lookup_map)
             out_ai: list[str] = []
             for inner_norm in inner_norms:
-                if inner_norm.startswith(("source:", "rating:", "booru:")):
+                if inner_norm.startswith(("source:", "rating:", "booru:", "triage:")):
                     continue
                 inner_base = (
                     inner_norm.split(":", 1)[1] if is_recognized_prefix(inner_norm) else inner_norm
@@ -462,7 +462,16 @@ class TagCurationContext:
         results: list[str] = []
         for raw_norm in norm_tokens:
             if raw_norm.startswith(
-                ("booru:", "source:", "rating:", "meta:", "language:", "site:", "studio:")
+                (
+                    "booru:",
+                    "triage:",
+                    "source:",
+                    "rating:",
+                    "meta:",
+                    "language:",
+                    "site:",
+                    "studio:",
+                )
             ):
                 results.append(raw_norm)
                 continue
@@ -588,7 +597,7 @@ def apply_tag_curation(
     for tag in expanded_set:
         if tag.startswith("tagai:"):
             continue
-        if not tag.startswith(("booru:", "source:", "rating:")):
+        if not tag.startswith(("booru:", "triage:", "source:", "rating:")):
             real_bases.add(tag)
             if is_recognized_prefix(tag):
                 base_val = tag.split(":", 1)[1]

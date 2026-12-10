@@ -501,6 +501,49 @@ def _add_purge_parser(subparsers) -> None:
     )
 
 
+def _add_repair_db_parser(subparsers) -> None:
+    """Adds the repair-db command."""
+    parser = subparsers.add_parser(
+        "repair-db",
+        help="Retroactively repair fabricated Pixiv sources, false sparse ratings, drifted counts, and SQLite state",
+        formatter_class=ColorHelpFormatter,
+    )
+    parser.add_argument(
+        "--spath",
+        help="Path to Shimmie2 root (required for pixiv-sources, sparse-ratings, and counts)",
+    )
+    parser.add_argument(
+        "--user",
+        default=None,
+        help="Shimmie2 username for source_histories audit entries (Defaults to config user)",
+    )
+    parser.add_argument(
+        "--steps",
+        default="",
+        help='Comma-separated steps to run (Default: all = "pixiv-sources,sparse-ratings,counts,staging-state,posts-cache")',
+    )
+    parser.add_argument(
+        "--smax",
+        type=int,
+        default=50,
+        help="Max safe rating threshold for sparse-ratings repair (Default: 50)",
+    )
+    parser.add_argument(
+        "--no-vacuum",
+        action="store_true",
+        help="Skip SQLite VACUUM on posts_cache.db after deleting empty stubs",
+    )
+    parser.add_argument(
+        "--log",
+        help="Output log path (Defaults to repair_db.log or repair_db_dry_run.log)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Audit and write repair log without modifying PostgreSQL or SQLite databases",
+    )
+
+
 def _add_sync_pools_parser(subparsers) -> None:
     """Adds the sync-pools command."""
     parser = subparsers.add_parser(
@@ -708,6 +751,142 @@ def _add_triage_parser(subparsers) -> None:
     _add_xattr_args(parser)
 
 
+def _add_triage_db_parser(subparsers) -> None:
+    """Adds the triage-db command."""
+    parser = subparsers.add_parser(
+        "triage-db",
+        help="Non-destructively triage existing Shimmie2 posts via thumbnails and apply triage:* tags",
+        formatter_class=ColorHelpFormatter,
+    )
+    parser.add_argument("--spath", required=True, help="Path to Shimmie2 root")
+    parser.add_argument("--thumbs", help="Path to thumbnails (Defaults to spath/data/thumbs)")
+    parser.add_argument(
+        "--target-tag",
+        help="Only triage posts containing this tag (e.g., paid_reward)",
+    )
+    parser.add_argument(
+        "--exclude-tag",
+        default="",
+        help='Comma-separated tags to skip (e.g., "booru:danbooru,booru:gelbooru")',
+    )
+    parser.add_argument(
+        "--tag-prefix",
+        default="triage",
+        help="Tag namespace prefix to apply in Postgres (Default: triage -> triage:fluff, triage:comic)",
+    )
+    parser.add_argument(
+        "--granular-tags",
+        action="store_true",
+        help="Also attach stage-specific tags (e.g., triage:fluff_siglip, triage:fluff_crop)",
+    )
+    parser.add_argument(
+        "--include-videos",
+        action="store_true",
+        help="Also triage video/GIF posts via their static thumbnails (skipped by default)",
+    )
+    parser.add_argument(
+        "--reso-fluff",
+        default="",
+        help='Comma-separated WxH resolutions to flag as fluff (e.g., "1024x536,1200x630")',
+    )
+    parser.add_argument(
+        "--reso-protect",
+        default="",
+        help="Comma-separated exact WxH resolutions protected from Stage 2 geometry/resolution fluff",
+    )
+    parser.add_argument(
+        "--thumb-fluff",
+        nargs="?",
+        const="800",
+        default="",
+        metavar="PX",
+        help="Flag images whose longest side matches these px caps (Default when bare: 800)",
+    )
+    parser.add_argument(
+        "--min-long-side",
+        type=int,
+        default=0,
+        help="Minimum longest side in pixels; flags smaller posts as fluff (Default: 0 = off)",
+    )
+    parser.add_argument(
+        "--min-size", type=int, default=250, help="Minimum shortest side in pixels (Default: 250)"
+    )
+    parser.add_argument(
+        "--max-ratio",
+        type=float,
+        default=0.0,
+        help="Maximum aspect ratio before flagging (Default: 0.0 = disabled)",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Use full staging triage rules (sketch, crop, soft fluff, Stage 3A short-circuit) instead of conservative DB-safe rules",
+    )
+    parser.add_argument(
+        "--model",
+        choices=["vit", "vit-large", "swinv2", "convnext", "eva02"],
+        default="eva02",
+        help="SmilingWolf model to use (Default: eva02)",
+    )
+    parser.add_argument(
+        "--batch", type=int, default=20, help="Batch size for GPU inference (Default: 20)"
+    )
+    parser.add_argument(
+        "--gen-threshold",
+        type=float,
+        default=0.35,
+        help="General tag confidence threshold (Default: 0.35)",
+    )
+    parser.add_argument(
+        "--char-threshold",
+        type=float,
+        default=0.75,
+        help="Character tag confidence threshold (Default: 0.75)",
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=max(1, (os.cpu_count() or 1) // 2),
+        help="Thread count for parallel thumbnail decoding",
+    )
+    parser.add_argument(
+        "--start-id",
+        type=int,
+        default=1,
+        help="Minimum Shimmie2 image ID to start scanning from (Default: 1)",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="Stop after evaluating N untriaged posts (Default: 0 = unlimited)",
+    )
+    parser.add_argument(
+        "--log",
+        help="Output report log path (Defaults to triage_db.log or triage_db_dry_run.log)",
+    )
+    parser.add_argument(
+        "--retriage",
+        action="store_true",
+        help="Re-evaluate posts already recorded in database/triage_db_state.db",
+    )
+    parser.add_argument(
+        "--clear-tags",
+        action="store_true",
+        help="Remove all <tag-prefix>:* tags from Postgres and reset triaged_posts (preserves GPU cache), then exit",
+    )
+    parser.add_argument(
+        "--clear-cache",
+        action="store_true",
+        help="Wipe cached GPU inference scores in triage_db_state.db (can be combined with --clear-tags)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Log verdicts without writing tags to Postgres or updating triage_db_state.db",
+    )
+
+
 def _add_update_ratings_parser(subparsers) -> None:
     """Adds the update-ratings command."""
     parser = subparsers.add_parser(
@@ -819,9 +998,11 @@ def setup_parser():
     _add_import_csv_parser(subparsers)
     _add_prep_paid_parser(subparsers)
     _add_purge_parser(subparsers)
+    _add_repair_db_parser(subparsers)
     _add_sync_pools_parser(subparsers)
     _add_tag_dump_parser(subparsers)
     _add_triage_parser(subparsers)
+    _add_triage_db_parser(subparsers)
     _add_update_ratings_parser(subparsers)
 
     try:
@@ -900,6 +1081,10 @@ def _dispatch(args, parser_csv) -> None:
         from tools import purge
 
         purge.purge_images(args)
+    elif args.command == "repair-db":
+        from tools import repair_db
+
+        repair_db.run_repair_db(args)
     elif args.command == "tag-dump":
         from tools import tag_dump
 
@@ -908,6 +1093,10 @@ def _dispatch(args, parser_csv) -> None:
         from tools import triage
 
         triage.run_triage(args)
+    elif args.command == "triage-db":
+        from tools import triage_db
+
+        triage_db.run_triage_db(args)
     elif args.command == "update-ratings":
         from tools import update_ratings
 
