@@ -7,7 +7,7 @@ import zlib
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
@@ -458,6 +458,7 @@ def run_triage_db(args) -> None:
     total_kept = 0
     total_comics = 0
     total_fluff = 0
+    total_decode_errors = 0
     total_missing_thumbs = 0
     total_cache_hits = 0
     total_gpu_evals = 0
@@ -657,7 +658,7 @@ def run_triage_db(args) -> None:
                                             img_id,
                                             hsh,
                                             TriageVerdict(
-                                                p, "FLUFF", "Stage 3 (Decode)", "unreadable_thumb"
+                                                p, "ERROR", "Stage 3 (Decode)", "unreadable_thumb"
                                             ),
                                         )
                                     )
@@ -750,7 +751,7 @@ def run_triage_db(args) -> None:
                                             img_id,
                                             hsh,
                                             TriageVerdict(
-                                                p, "FLUFF", "Stage 3 (Decode)", "unreadable_thumb"
+                                                p, "ERROR", "Stage 3 (Decode)", "unreadable_thumb"
                                             ),
                                         )
                                     )
@@ -845,7 +846,7 @@ def run_triage_db(args) -> None:
                         _save_cached_scores(state_conn, new_score_rows)
 
                     # Commit chunk verdicts to Postgres & triaged_posts checkpoint
-                    now_iso = datetime.now(timezone.utc).isoformat()
+                    now_iso = datetime.now(UTC).isoformat()
                     pg_tag_pairs: set[tuple[int, str]] = set()
                     state_rows: list[tuple[int, str, str, str, str, str]] = []
                     chunk_fluff = 0
@@ -860,19 +861,24 @@ def run_triage_db(args) -> None:
                             total_kept += 1
                             continue
 
-                        if verdict.category == "FLUFF":
-                            total_fluff += 1
-                            chunk_fluff += 1
-                            base_tag = f"{tag_prefix}:fluff"
+                        if verdict.category == "ERROR":
+                            total_decode_errors += 1
+                            pg_tag_pairs.add((img_id, f"{tag_prefix}:unreadable_thumb"))
                         else:
-                            total_comics += 1
-                            chunk_comic += 1
-                            base_tag = f"{tag_prefix}:comic"
+                            if verdict.category == "FLUFF":
+                                total_fluff += 1
+                                chunk_fluff += 1
+                                base_tag = f"{tag_prefix}:fluff"
+                            else:
+                                total_comics += 1
+                                chunk_comic += 1
+                                base_tag = f"{tag_prefix}:comic"
 
-                        pg_tag_pairs.add((img_id, base_tag))
-                        if granular_tags:
-                            slug = _granular_tag_suffix(verdict.stage)
-                            pg_tag_pairs.add((img_id, f"{base_tag}_{slug}"[:255]))
+                            pg_tag_pairs.add((img_id, base_tag))
+                            if granular_tags:
+                                slug = _granular_tag_suffix(verdict.stage)
+                                if not base_tag.endswith(f":{slug}"):
+                                    pg_tag_pairs.add((img_id, f"{base_tag}_{slug}"[:255]))
 
                         top_sig = ", ".join(
                             f"{k}={v:.2f}" for k, v in list(verdict.siglip_scores.items())[:3]
@@ -892,18 +898,28 @@ def run_triage_db(args) -> None:
                     if not dry_run:
                         if retriage and tag_id_map and chunk_results:
                             eval_ids = [img_id for img_id, _, _ in chunk_results]
-                            existing_triage_tids = list(tag_id_map.values())
-                            pg_cur.execute(
-                                """
-                                DELETE FROM image_tags
-                                WHERE image_id = ANY(%s) AND tag_id = ANY(%s)
-                                RETURNING tag_id
-                                """,
-                                (eval_ids, existing_triage_tids),
+                            owned_prefixes = (
+                                f"{tag_prefix}:fluff",
+                                f"{tag_prefix}:comic",
+                                f"{tag_prefix}:unreadable_thumb",
                             )
-                            affected_tag_ids.update(
-                                int(r[0]) for r in pg_cur.fetchall() if r[0] is not None
-                            )
+                            existing_triage_tids = [
+                                tid
+                                for tname, tid in tag_id_map.items()
+                                if tname.startswith(owned_prefixes)
+                            ]
+                            if existing_triage_tids:
+                                pg_cur.execute(
+                                    """
+                                    DELETE FROM image_tags
+                                    WHERE image_id = ANY(%s) AND tag_id = ANY(%s)
+                                    RETURNING tag_id
+                                    """,
+                                    (eval_ids, existing_triage_tids),
+                                )
+                                affected_tag_ids.update(
+                                    int(r[0]) for r in pg_cur.fetchall() if r[0] is not None
+                                )
 
                         if pg_tag_pairs:
                             ensure_tags_in_db(
@@ -964,6 +980,6 @@ def run_triage_db(args) -> None:
         f"\n[✓] triage-db complete ({mode_word}): {total_checked:,} checked "
         f"({total_cache_hits:,} cached, {total_gpu_evals:,} GPU) | "
         f"Kept: {total_kept:,} | Comics: {total_comics:,} | Fluff: {total_fluff:,} | "
-        f"Missing thumbs: {total_missing_thumbs:,}"
+        f"Unreadable thumbs: {total_decode_errors:,} | Missing thumbs: {total_missing_thumbs:,}"
     )
     print(f"[INFO] Report log: {log_path.resolve()}")

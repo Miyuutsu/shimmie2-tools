@@ -887,6 +887,295 @@ def _add_triage_db_parser(subparsers) -> None:
     )
 
 
+def _add_dedup_db_parser(subparsers) -> None:
+    """Adds the dedup-db command."""
+    parser = subparsers.add_parser(
+        "dedup-db",
+        help="CPU-only board-wide perceptual downscale detector (tags triage:downscale)",
+        formatter_class=ColorHelpFormatter,
+    )
+    parser.add_argument("--spath", required=True, help="Path to Shimmie2 root")
+    parser.add_argument("--thumbs", help="Path to thumbnails (Defaults to spath/data/thumbs)")
+    parser.add_argument(
+        "--user",
+        default=None,
+        help="Shimmie2 username for --merge-to-master history entries (Defaults to config user)",
+    )
+    parser.add_argument("--artist", help="Only match downscales within a single artist slug")
+    parser.add_argument(
+        "--global-scan",
+        action="store_true",
+        help="Match downscales globally across all indexed images (including artist:tagme)",
+    )
+    parser.add_argument("--target-tag", help="Only index images carrying this tag")
+    parser.add_argument(
+        "--exclude-tag",
+        default="",
+        help="Comma-separated tags to skip while indexing dHashes",
+    )
+    parser.add_argument(
+        "--tag-prefix",
+        default="triage",
+        help="Tag namespace prefix in Postgres (Default: triage -> triage:downscale)",
+    )
+    parser.add_argument(
+        "--max-hamming",
+        type=int,
+        default=3,
+        help="Maximum 64-bit dHash Hamming distance for a match (Default: 3)",
+    )
+    parser.add_argument(
+        "--min-area-ratio",
+        type=float,
+        default=1.25,
+        help="Minimum pixel area ratio (large / small) to flag as downscale (Default: 1.25)",
+    )
+    parser.add_argument(
+        "--max-ratio-diff",
+        type=float,
+        default=0.025,
+        help="Maximum relative aspect-ratio difference allowed (Default: 0.025)",
+    )
+    parser.add_argument(
+        "--merge-to-master",
+        action="store_true",
+        help="Copy unique tags, higher-priority source, rating, and pool entries from downscales to masters",
+    )
+    parser.add_argument(
+        "--include-videos",
+        action="store_true",
+        help="Include video/GIF thumbnails when indexing dHashes (skipped by default)",
+    )
+    parser.add_argument(
+        "--index-only",
+        action="store_true",
+        help="Only populate database/dhash_index.db and exit without matching",
+    )
+    parser.add_argument(
+        "--skip-index",
+        action="store_true",
+        help="Skip Pass 1 hashing and run Pass 2 matching directly on existing dhash_index.db",
+    )
+    parser.add_argument(
+        "--start-id", type=int, default=1, help="Minimum image ID to index from (Default: 1)"
+    )
+    parser.add_argument(
+        "--limit", type=int, default=0, help="Stop indexing after N images (Default: 0 = unlimited)"
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=max(1, (os.cpu_count() or 1) // 2),
+        help="Thread count for parallel thumbnail dHashing",
+    )
+    parser.add_argument("--log", help="Output log path (Defaults to dedup_db.log)")
+    parser.add_argument(
+        "--clear-tags",
+        action="store_true",
+        help="Remove <tag-prefix>:downscale from Postgres and reset downscale_pairs, then exit",
+    )
+    parser.add_argument(
+        "--clear-cache",
+        action="store_true",
+        help="Wipe database/dhash_index.db (can be combined with --clear-tags)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Write dedup_db_dry_run.log without tagging Postgres or merging metadata",
+    )
+
+
+def _add_mine_artists_parser(subparsers) -> None:
+    """Adds the mine-artists command."""
+    parser = subparsers.add_parser(
+        "mine-artists",
+        help="Mine canonical artist aliases into database/artists.db from Postgres and/or Danbooru dumps",
+        formatter_class=ColorHelpFormatter,
+    )
+    parser.add_argument("--spath", help="Path to Shimmie2 root (for Postgres mining)")
+    parser.add_argument(
+        "--danbooru-artists",
+        help="Path to Danbooru /artists.json or .jsonl dump to ingest unambiguous other_names",
+    )
+    parser.add_argument(
+        "--all-danbooru",
+        action="store_true",
+        help="Import all unambiguous Danbooru aliases instead of only aliases present in Postgres",
+    )
+    parser.add_argument(
+        "--min-posts",
+        type=int,
+        default=3,
+        help="Minimum creator-URL posts required to accept an alias (Default: 3)",
+    )
+    parser.add_argument(
+        "--min-overlap",
+        type=int,
+        default=3,
+        help="Minimum dual-artist merged posts required for co-occurrence mining (Default: 3)",
+    )
+    parser.add_argument(
+        "--skip-urls", action="store_true", help="Skip creator source-URL pivot mining"
+    )
+    parser.add_argument(
+        "--skip-cooccurrence",
+        action="store_true",
+        help="Skip merged multi-artist co-occurrence mining",
+    )
+    parser.add_argument(
+        "--skip-wiki", action="store_true", help="Skip local PostgreSQL wiki_pages parsing"
+    )
+    parser.add_argument(
+        "--danbooru-api",
+        action="store_true",
+        help="Sync all active Danbooru artist tag aliases (/tag_aliases.json) via JSON API (cached in danbooru_wiki_cache.db)",
+    )
+    parser.add_argument(
+        "--api-lookup-unresolved",
+        action="store_true",
+        help="Query Danbooru /artists.json (name & URL finder) for remaining unresolved Shimmie2 artists",
+    )
+    parser.add_argument(
+        "--api-min-posts",
+        type=int,
+        default=5,
+        help="Minimum Shimmie2 posts for --api-lookup-unresolved queries (Default: 5)",
+    )
+    parser.add_argument(
+        "--api-limit",
+        type=int,
+        default=0,
+        help="Maximum HTTP requests for --api-lookup-unresolved (Default: 0 = unlimited)",
+    )
+    parser.add_argument(
+        "--api-delay",
+        type=float,
+        default=0.35,
+        help="Seconds to pause between Danbooru API requests (Default: 0.35)",
+    )
+    parser.add_argument(
+        "--refresh-api-aliases",
+        action="store_true",
+        help="Force a fresh re-sync of /tag_aliases.json into danbooru_wiki_cache.db",
+    )
+    parser.add_argument(
+        "--danbooru-user", default=None, help="Optional Danbooru username (or DANBOORU_USER env)"
+    )
+    parser.add_argument(
+        "--danbooru-key", default=None, help="Optional Danbooru API key (or DANBOORU_API_KEY env)"
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow updating existing rows in database/artists.db",
+    )
+    parser.add_argument(
+        "-o", "--out", help="Output review CSV path (Defaults to mined_artists.csv)"
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Write mined_artists_dry_run.csv without modifying database/artists.db",
+    )
+
+
+def _add_update_tags_parser(subparsers) -> None:
+    """Adds the update-tags command."""
+    parser = subparsers.add_parser(
+        "update-tags",
+        help="Refresh Shimmie2 tags from posts_cache.db and/or audit/enrich using triage-db EVA02 cache",
+        formatter_class=ColorHelpFormatter,
+    )
+    parser.add_argument("--spath", required=True, help="Path to Shimmie2 root")
+    parser.add_argument(
+        "--user",
+        default=None,
+        help="Shimmie2 username for history entries (Defaults to config user)",
+    )
+    parser.add_argument(
+        "--from-cache",
+        action="store_true",
+        help="Refresh tags, sources, and ratings from database/posts_cache.db (Default if neither mode set)",
+    )
+    parser.add_argument(
+        "--from-triage-cache",
+        action="store_true",
+        help="Run CPU-only audit/enrichment using cached EVA02 scores in database/triage_db_state.db",
+    )
+    parser.add_argument(
+        "--only-tagme",
+        action="store_true",
+        help="In --from-cache mode, only scan posts with tagme/artist:tagme/character:tagme/series:tagme",
+    )
+    parser.add_argument(
+        "--overwrite-ratings",
+        action="store_true",
+        help="In --from-cache mode, also update existing non-'?' ratings from posts_cache.db",
+    )
+    parser.add_argument(
+        "--flag-mistagged",
+        action="store_true",
+        help="In --from-triage-cache mode, tag clear EVA02 contradictions with triage:mistagged",
+    )
+    parser.add_argument(
+        "--fill-characters",
+        action="store_true",
+        help="In --from-triage-cache mode, promote high-confidence EVA02 characters onto character:tagme posts",
+    )
+    parser.add_argument(
+        "--fill-tagai",
+        action="store_true",
+        help="In --from-triage-cache mode, apply missing tagai:* shadow tags from cached EVA02 scores",
+    )
+    parser.add_argument(
+        "--model",
+        choices=["vit", "vit-large", "swinv2", "convnext", "eva02"],
+        default="eva02",
+        help="Cached triage-db model name to read (Default: eva02)",
+    )
+    parser.add_argument(
+        "--gen-threshold",
+        type=float,
+        default=0.35,
+        help="General tag threshold for --fill-tagai (Default: 0.35)",
+    )
+    parser.add_argument(
+        "--char-threshold",
+        type=float,
+        default=0.85,
+        help="Character threshold for --fill-characters / --fill-tagai (Default: 0.85)",
+    )
+    parser.add_argument(
+        "--tag-prefix",
+        default="triage",
+        help="Tag prefix for --flag-mistagged (Default: triage -> triage:mistagged)",
+    )
+    parser.add_argument(
+        "--use-map",
+        dest="use_map_csv",
+        help="Override tagmap path (Defaults to database/tagmap.db)",
+    )
+    parser.add_argument("--target-tag", help="Only process posts containing this tag")
+    parser.add_argument("--exclude-tag", default="", help="Comma-separated tags to skip")
+    parser.add_argument("--smax", type=int, default=50, help="Max safe rating (Default: 50)")
+    parser.add_argument(
+        "--qmax", type=int, default=250, help="Max questionable rating (Default: 250)"
+    )
+    parser.add_argument(
+        "--start-id", type=int, default=1, help="Minimum image ID for --from-cache (Default: 1)"
+    )
+    parser.add_argument(
+        "--limit", type=int, default=0, help="Stop after N posts (Default: 0 = unlimited)"
+    )
+    parser.add_argument("--log", help="Output log path (Defaults to update_tags.log)")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Write update_tags_dry_run.log without modifying Postgres",
+    )
+
+
 def _add_update_ratings_parser(subparsers) -> None:
     """Adds the update-ratings command."""
     parser = subparsers.add_parser(
@@ -1002,7 +1291,10 @@ def setup_parser():
     _add_sync_pools_parser(subparsers)
     _add_tag_dump_parser(subparsers)
     _add_triage_parser(subparsers)
+    _add_dedup_db_parser(subparsers)
+    _add_mine_artists_parser(subparsers)
     _add_triage_db_parser(subparsers)
+    _add_update_tags_parser(subparsers)
     _add_update_ratings_parser(subparsers)
 
     try:
@@ -1093,10 +1385,22 @@ def _dispatch(args, parser_csv) -> None:
         from tools import triage
 
         triage.run_triage(args)
+    elif args.command == "dedup-db":
+        from tools import dedup_db
+
+        dedup_db.run_dedup_db(args)
+    elif args.command == "mine-artists":
+        from tools import mine_artists
+
+        mine_artists.run_mine_artists(args)
     elif args.command == "triage-db":
         from tools import triage_db
 
         triage_db.run_triage_db(args)
+    elif args.command == "update-tags":
+        from tools import update_tags
+
+        update_tags.run_update_tags(args)
     elif args.command == "update-ratings":
         from tools import update_ratings
 

@@ -126,25 +126,32 @@ VISIBLE_FACE_ANCHOR_TAGS = VISIBLE_EYE_COLOR_TAGS | {
     "empty_eyes",
 }
 
-EVA_HARD_FLUFF_TAGS = {
+FAKE_SCREENSHOT_TAGS = {
+    "fake_screenshot",
+    "fake_phone_screenshot",
+    "phone_screenshot",
+}
+
+EVA_REAL_FLUFF_TAGS = {
     "real_life",
     "real_life_insert",
     "photo_(medium)",
+    "action_figure",
+    "merchandise",
+    "acrylic_stand",
+    "tin_badge",
+}
+
+EVA_UI_FLUFF_TAGS = {
     "screenshot",
     "interface",
     "website",
     "text_focus",
     "calendar",
     "chart",
-    "action_figure",
-    "merchandise",
-    "acrylic_stand",
-    "tin_badge",
-    "dakimakura_(object)",
     "chat_log",
     "gameplay_mechanics",
     "health_bar",
-    "card_(medium)",
     "text_messaging",
 }
 
@@ -160,13 +167,10 @@ EVA_SOFT_FLUFF_TAGS = {
 
 COMIC_BLOCKER_TAGS = {
     "chat_log",
-    "fake_screenshot",
-    "fake_phone_screenshot",
     "gameplay_mechanics",
     "interface",
     "screenshot",
     "website",
-    "card_(medium)",
     "calendar",
     "chart",
 }
@@ -1070,46 +1074,49 @@ def _classify_stage3b_verdict(
             import_tags,
         )
 
-    # 2. Comic / 4koma / Manga Routing (Evaluated BEFORE text_focus / crop rules so comics aren't lost to fluff)
-    danbooru_comic_conf = max((raw_gens.get(t, 0.0) for t in COMIC_DANBOORU_TAGS), default=0.0)
-    comic_blocker_conf = max((raw_gens.get(t, 0.0) for t in COMIC_BLOCKER_TAGS), default=0.0)
-    has_dialogue = (
-        raw_gens.get("speech_bubble", 0.0) >= 0.28 or raw_gens.get("thought_bubble", 0.0) >= 0.28
-    )
-    has_comic_layout = (
-        raw_gens.get("multiple_views", 0.0) >= 0.25
-        or raw_gens.get("monochrome", 0.0) >= 0.35
-        or raw_gens.get("greyscale", 0.0) >= 0.35
-    )
-    if comic_blocker_conf < 0.22 and (
-        danbooru_comic_conf >= 0.30
-        or (best_comic_val >= 0.35 and best_comic_val >= best_keep_val * 0.70)
-        or (has_dialogue and (danbooru_comic_conf >= 0.15 or has_comic_layout))
-    ):
-        return TriageVerdict(
-            src_path,
-            "COMIC",
-            "Stage 3B (Comic)",
-            f"comic_or_manga (eva_comic={danbooru_comic_conf:.2f}, siglip_comic={best_comic_val:.2f})",
-            sorted_siglip,
-            raw_chars,
-            raw_gens,
-            raw_ratings,
-            import_tags,
+    # 2. Comic / 4koma / Manga Routing (staging only; conservative DB triage evaluates them via normal fluff rules)
+    if not conservative:
+        danbooru_comic_conf = max((raw_gens.get(t, 0.0) for t in COMIC_DANBOORU_TAGS), default=0.0)
+        comic_blocker_conf = max((raw_gens.get(t, 0.0) for t in COMIC_BLOCKER_TAGS), default=0.0)
+        has_dialogue = (
+            raw_gens.get("speech_bubble", 0.0) >= 0.28
+            or raw_gens.get("thought_bubble", 0.0) >= 0.28
         )
+        has_comic_layout = (
+            raw_gens.get("multiple_views", 0.0) >= 0.25
+            or raw_gens.get("monochrome", 0.0) >= 0.35
+            or raw_gens.get("greyscale", 0.0) >= 0.35
+        )
+        if comic_blocker_conf < 0.22 and (
+            danbooru_comic_conf >= 0.30
+            or (best_comic_val >= 0.35 and best_comic_val >= best_keep_val * 0.70)
+            or (has_dialogue and (danbooru_comic_conf >= 0.15 or has_comic_layout))
+        ):
+            return TriageVerdict(
+                src_path,
+                "COMIC",
+                "Stage 3B (Comic)",
+                f"comic_or_manga (eva_comic={danbooru_comic_conf:.2f}, siglip_comic={best_comic_val:.2f})",
+                sorted_siglip,
+                raw_chars,
+                raw_gens,
+                raw_ratings,
+                import_tags,
+            )
 
     has_face_anchor = any(raw_gens.get(t, 0.0) >= gen_threshold for t in VISIBLE_FACE_ANCHOR_TAGS)
     subject_conf = max((raw_gens.get(t, 0.0) for t in CORE_SUBJECT_TAGS), default=0.0)
     confident_gen_count = sum(1 for v in raw_gens.values() if v >= gen_threshold)
     photo_bg_conf = raw_gens.get("photo_background", 0.0)
+    is_fake_ui_art = any(raw_gens.get(t, 0.0) >= 0.15 for t in FAKE_SCREENSHOT_TAGS)
 
-    # 3. EVA02 Hard & Soft Fluff Tags (UI, Cards, Chat Logs, Merch, IRL Photos)
-    hard_fluff_floor = 0.45 if conservative else 0.28
-    hard_fluff_hits = [
-        (t, raw_gens[t]) for t in EVA_HARD_FLUFF_TAGS if raw_gens.get(t, 0.0) >= hard_fluff_floor
+    # 3. EVA02 Hard & Soft Fluff Tags (IRL Photos, Merch, and Non-Parody UI/Screenshots)
+    real_fluff_floor = 0.45 if conservative else 0.28
+    real_fluff_hits = [
+        (t, raw_gens[t]) for t in EVA_REAL_FLUFF_TAGS if raw_gens.get(t, 0.0) >= real_fluff_floor
     ]
-    if hard_fluff_hits:
-        fluff_tag, fluff_conf = max(hard_fluff_hits, key=lambda kv: kv[1])
+    if real_fluff_hits:
+        fluff_tag, fluff_conf = max(real_fluff_hits, key=lambda kv: kv[1])
         return TriageVerdict(
             src_path,
             "FLUFF",
@@ -1121,6 +1128,29 @@ def _classify_stage3b_verdict(
             raw_ratings,
             import_tags,
         )
+
+    # Protect drawn fake screenshots / phone UIs / game parodies (and drawn characters in conservative mode)
+    allow_ui_fluff = not is_fake_ui_art and (
+        not conservative or (subject_conf < 0.60 and not has_face_anchor)
+    )
+    if allow_ui_fluff:
+        ui_fluff_floor = 0.55 if conservative else 0.28
+        ui_fluff_hits = [
+            (t, raw_gens[t]) for t in EVA_UI_FLUFF_TAGS if raw_gens.get(t, 0.0) >= ui_fluff_floor
+        ]
+        if ui_fluff_hits:
+            fluff_tag, fluff_conf = max(ui_fluff_hits, key=lambda kv: kv[1])
+            return TriageVerdict(
+                src_path,
+                "FLUFF",
+                "Stage 3B (EVA02)",
+                f"eva_fluff_tag ({fluff_tag}={fluff_conf:.2f})",
+                sorted_siglip,
+                raw_chars,
+                raw_gens,
+                raw_ratings,
+                import_tags,
+            )
 
     if photo_bg_conf >= 0.65 and (subject_conf < 0.45 or (keep_sum < 0.15 and not has_face_anchor)):
         return TriageVerdict(
@@ -1224,7 +1254,8 @@ def _classify_stage3b_verdict(
     promo_floor = 0.40 if conservative else 0.12
     text_floor = 0.75 if conservative else 0.70
     if (
-        sorted_siglip.get("promo_or_price_sheet", 0.0) >= promo_floor
+        not is_fake_ui_art
+        and sorted_siglip.get("promo_or_price_sheet", 0.0) >= promo_floor
         and max_text_lang >= text_floor
     ):
         return TriageVerdict(
@@ -1370,6 +1401,19 @@ def _classify_stage3b_verdict(
             and best_fluff_val < 0.90
         )
     )
+    is_drawn_ui_override = (
+        best_fluff_key in {"ui_screenshot", "social_media_or_chat", "game_roster_or_menu"}
+        and not has_photo_signal
+        and photo_bg_conf < 0.50
+        and (
+            is_fake_ui_art
+            or (
+                conservative
+                and subject_conf >= 0.75
+                and (has_face_anchor or confident_gen_count >= 10)
+            )
+        )
+    )
     siglip_fluff_triggered = (
         (fluff_sum >= 0.75 and best_fluff_val >= 0.50 and best_fluff_val > best_keep_val)
         if conservative
@@ -1379,6 +1423,7 @@ def _classify_stage3b_verdict(
         siglip_fluff_triggered
         and best_fluff_key not in {"doll_or_figurine", "merch_on_desk"}
         and not is_strong_cg_override
+        and not is_drawn_ui_override
     ):
         return TriageVerdict(
             src_path,

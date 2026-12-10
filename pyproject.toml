@@ -1,7 +1,7 @@
 [project]
 name = "shimmie2-tools"
 version = "0.5.0"
-requires-python = ">=3.10"
+requires-python = ">=3.13"
 dependencies = [
     "av>=10.0.0",
     "huggingface-hub>=0.23.0",
@@ -20,7 +20,7 @@ dependencies = [
 ]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py313"
 line-length = 100
 
 [tool.ruff.format]

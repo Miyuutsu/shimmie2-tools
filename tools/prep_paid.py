@@ -11,7 +11,7 @@ import tarfile
 import zipfile
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -296,7 +296,7 @@ def _parse_timestamp(raw_val: Any) -> float | None:
         else:
             return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
     return dt.timestamp()
 
 
@@ -758,7 +758,7 @@ def _decode_twitter_snowflake(pid: int) -> float | None:
     if pid < (1 << 22):
         return None
     ts = ((pid >> 22) + TWITTER_EPOCH_MS) / 1000.0
-    now_ts = datetime.now(timezone.utc).timestamp() + 86400.0
+    now_ts = datetime.now(UTC).timestamp() + 86400.0
     if 1288834974.0 <= ts <= now_ts:
         return ts
     return None
@@ -854,9 +854,7 @@ def _resolve_post_timestamp(
                     rate = (anchors[-1][1] - anchors[0][1]) / (anchors[-1][0] - anchors[0][0])
                 if rate > 0.0:
                     est = nearest_ts + (pid - nearest_id) * rate
-                    return max(
-                        0.0, min(est, datetime.now(timezone.utc).timestamp())
-                    ), "extrapolated"
+                    return max(0.0, min(est, datetime.now(UTC).timestamp())), "extrapolated"
             return nearest_ts, "anchor_nearest"
 
         if group.platform in MONOTONIC_ID_PLATFORMS:
@@ -1331,7 +1329,7 @@ def _commit_artist_records(
                 completed_at = excluded.completed_at,
                 files_count = excluded.files_count
             """,
-            (unit_path, staging_dir, datetime.now(timezone.utc).isoformat(), final_count),
+            (unit_path, staging_dir, datetime.now(UTC).isoformat(), final_count),
         )
     timeline_conn.commit()
     state_conn.commit()
@@ -1537,7 +1535,7 @@ def run_prep_paid(args) -> None:
                     source_root = excluded.source_root,
                     created_at = excluded.created_at
                 """,
-                (out_str, src_str, datetime.now(timezone.utc).isoformat()),
+                (out_str, src_str, datetime.now(UTC).isoformat()),
             )
             state_conn.commit()
             script_path = _write_cleanup_wrapper(out_dir)
