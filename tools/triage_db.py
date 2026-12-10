@@ -370,7 +370,9 @@ def _clear_triage_tags(pg_conn, tag_prefix: str, *, clear_cache: bool = False) -
         else:
             tag_ids = [int(r[0]) for r in found]
             total_links = sum(int(r[2] or 0) for r in found)
-            print(f"[*] Removing {len(tag_ids):,} '{like_pattern}' tag(s) ({total_links:,} links)...")
+            print(
+                f"[*] Removing {len(tag_ids):,} '{like_pattern}' tag(s) ({total_links:,} links)..."
+            )
             cur.execute("DELETE FROM image_tags WHERE tag_id = ANY(%s)", (tag_ids,))
             cur.execute("DELETE FROM tags WHERE id = ANY(%s)", (tag_ids,))
             pg_conn.commit()
@@ -420,7 +422,9 @@ def run_triage_db(args) -> None:
             pg_conn.close()
         return
 
-    thumbs_dir = Path(args.thumbs).resolve() if args.thumbs else Path(args.spath) / "data" / "thumbs"
+    thumbs_dir = (
+        Path(args.thumbs).resolve() if args.thumbs else Path(args.spath) / "data" / "thumbs"
+    )
     if not thumbs_dir.is_dir():
         pg_conn.close()
         print(f"[ERROR] Thumbnails directory not found at {thumbs_dir}")
@@ -781,7 +785,9 @@ def run_triage_db(args) -> None:
                                     )
                                     chunk_results.append((img_id, hsh, fluff_v))
                                 else:
-                                    eva_survivors.append((img_id, hsh, p, ar, pil_frames, sorted_sig))
+                                    eva_survivors.append(
+                                        (img_id, hsh, p, ar, pil_frames, sorted_sig)
+                                    )
 
                             if not eva_survivors:
                                 continue
@@ -944,7 +950,9 @@ def run_triage_db(args) -> None:
                         break
     finally:
         if affected_tag_ids and not dry_run:
-            print(f"\nRecalculating tag usage counts for {len(affected_tag_ids):,} triage tag(s)...")
+            print(
+                f"\nRecalculating tag usage counts for {len(affected_tag_ids):,} triage tag(s)..."
+            )
             with pg_conn.cursor() as pg_cur:
                 recalculate_tag_counts(pg_cur, affected_tag_ids, prune_orphans=True)
             pg_conn.commit()

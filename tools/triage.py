@@ -126,22 +126,6 @@ VISIBLE_FACE_ANCHOR_TAGS = VISIBLE_EYE_COLOR_TAGS | {
     "empty_eyes",
 }
 
-HEAD_CROP_TAGS = {
-    "head_out_of_frame",
-    "eyes_out_of_frame",
-}
-
-CLOSEUP_FOCUS_TAGS = {
-    "breast_focus",
-    "ass_focus",
-    "thigh_focus",
-    "foot_focus",
-    "hand_focus",
-    "hip_focus",
-    "navel_focus",
-    "crotch_focus",
-}
-
 EVA_HARD_FLUFF_TAGS = {
     "real_life",
     "real_life_insert",
@@ -158,8 +142,6 @@ EVA_HARD_FLUFF_TAGS = {
     "tin_badge",
     "dakimakura_(object)",
     "chat_log",
-    "fake_screenshot",
-    "fake_phone_screenshot",
     "gameplay_mechanics",
     "health_bar",
     "card_(medium)",
@@ -1002,7 +984,7 @@ def _check_stage3a_siglip_fluff(
         fluff_sum >= 0.65
         and best_fluff_val > best_keep_val
         and best_fluff_val > best_comic_val
-        and best_fluff_key not in {"doll_or_figurine", "irl_photo"}
+        and best_fluff_key not in {"doll_or_figurine", "irl_photo", "merch_on_desk"}
     ):
         return (
             TriageVerdict(
@@ -1116,7 +1098,12 @@ def _classify_stage3b_verdict(
             import_tags,
         )
 
-    # 3. EVA02 Hard & Soft Fluff Tags (UI, Fake Screenshots, Cards, Chat Logs, Merch, IRL Photos)
+    has_face_anchor = any(raw_gens.get(t, 0.0) >= gen_threshold for t in VISIBLE_FACE_ANCHOR_TAGS)
+    subject_conf = max((raw_gens.get(t, 0.0) for t in CORE_SUBJECT_TAGS), default=0.0)
+    confident_gen_count = sum(1 for v in raw_gens.values() if v >= gen_threshold)
+    photo_bg_conf = raw_gens.get("photo_background", 0.0)
+
+    # 3. EVA02 Hard & Soft Fluff Tags (UI, Cards, Chat Logs, Merch, IRL Photos)
     hard_fluff_floor = 0.45 if conservative else 0.28
     hard_fluff_hits = [
         (t, raw_gens[t]) for t in EVA_HARD_FLUFF_TAGS if raw_gens.get(t, 0.0) >= hard_fluff_floor
@@ -1128,6 +1115,19 @@ def _classify_stage3b_verdict(
             "FLUFF",
             "Stage 3B (EVA02)",
             f"eva_fluff_tag ({fluff_tag}={fluff_conf:.2f})",
+            sorted_siglip,
+            raw_chars,
+            raw_gens,
+            raw_ratings,
+            import_tags,
+        )
+
+    if photo_bg_conf >= 0.65 and (subject_conf < 0.45 or (keep_sum < 0.15 and not has_face_anchor)):
+        return TriageVerdict(
+            src_path,
+            "FLUFF",
+            "Stage 3B (EVA02)",
+            f"eva_photo_fluff (photo_background={photo_bg_conf:.2f}, subj={subject_conf:.2f})",
             sorted_siglip,
             raw_chars,
             raw_gens,
@@ -1290,62 +1290,28 @@ def _classify_stage3b_verdict(
                 import_tags,
             )
 
-    # 5. Disembodied Crop / Torso-Only / PNG Grid Head-Cutout Rules (staging only)
-    has_face_anchor = any(raw_gens.get(t, 0.0) >= gen_threshold for t in VISIBLE_FACE_ANCHOR_TAGS)
+    # 5. Headless Teaser Crop, PNG Grid Cutout & Wide Header Banner Rules (staging only)
     if not conservative:
-        has_eye_color = any(raw_gens.get(t, 0.0) >= gen_threshold for t in VISIBLE_EYE_COLOR_TAGS)
+        head_out_conf = raw_gens.get("head_out_of_frame", 0.0)
+        if not has_face_anchor and head_out_conf >= 0.65:
+            return TriageVerdict(
+                src_path,
+                "FLUFF",
+                "Stage 3B (Crop)",
+                f"disembodied_crop (head_out_of_frame={head_out_conf:.2f}, no_face_anchor)",
+                sorted_siglip,
+                raw_chars,
+                raw_gens,
+                raw_ratings,
+                import_tags,
+            )
+
         body_framing_conf = max(
             raw_gens.get("upper_body", 0.0),
             raw_gens.get("full_body", 0.0),
             raw_gens.get("cowboy_shot", 0.0),
             raw_gens.get("lower_body", 0.0),
         )
-
-        head_crop_hits = [(t, raw_gens[t]) for t in HEAD_CROP_TAGS if raw_gens.get(t, 0.0) >= 0.45]
-        best_head_tag, best_head_conf = max(head_crop_hits, key=lambda kv: kv[1], default=("", 0.0))
-        closeup_hits = [
-            (t, raw_gens[t]) for t in CLOSEUP_FOCUS_TAGS if raw_gens.get(t, 0.0) >= 0.60
-        ]
-        best_closeup_tag, best_closeup_conf = max(
-            closeup_hits, key=lambda kv: kv[1], default=("", 0.0)
-        )
-
-        if not has_eye_color and best_head_conf >= 0.45:
-            return TriageVerdict(
-                src_path,
-                "FLUFF",
-                "Stage 3B (Crop)",
-                f"disembodied_crop ({best_head_tag}={best_head_conf:.2f}, no_eye_color)",
-                sorted_siglip,
-                raw_chars,
-                raw_gens,
-                raw_ratings,
-                import_tags,
-            )
-
-        if (
-            not has_face_anchor
-            and body_framing_conf < 0.20
-            and raw_gens.get("looking_at_viewer", 0.0) < 0.20
-            and (raw_gens.get("cropped_torso", 0.0) >= 0.45 or best_closeup_conf >= 0.60)
-        ):
-            trigger_tag = (
-                "cropped_torso"
-                if raw_gens.get("cropped_torso", 0.0) >= best_closeup_conf
-                else best_closeup_tag
-            )
-            trigger_conf = max(raw_gens.get("cropped_torso", 0.0), best_closeup_conf)
-            return TriageVerdict(
-                src_path,
-                "FLUFF",
-                "Stage 3B (Crop)",
-                f"disembodied_crop ({trigger_tag}={trigger_conf:.2f}, no_face_or_framing)",
-                sorted_siglip,
-                raw_chars,
-                raw_gens,
-                raw_ratings,
-                import_tags,
-            )
 
         if (
             raw_gens.get("checkered_background", 0.0) >= 0.60
@@ -1385,24 +1351,23 @@ def _classify_stage3b_verdict(
                 import_tags,
             )
 
-    subject_conf = max((raw_gens.get(t, 0.0) for t in CORE_SUBJECT_TAGS), default=0.0)
-    confident_gen_count = sum(1 for v in raw_gens.values() if v >= gen_threshold)
-
     # 6. SigLIP Combined Fluff vs Keep Balance
     has_stylized_art_signal = (
         has_face_anchor
         or raw_gens.get("chromatic_aberration", 0.0) >= 0.20
         or raw_gens.get("anime_coloring", 0.0) >= 0.25
         or raw_gens.get("flat_color", 0.0) >= 0.30
-        or keep_sum >= 0.20
+        or keep_sum >= 0.08
     )
     is_strong_cg_override = best_fluff_key == "irl_photo" and (
         is_bar_censored
         or (
             not has_photo_signal
+            and photo_bg_conf < 0.50
             and subject_conf >= 0.80
-            and confident_gen_count >= 12
+            and confident_gen_count >= (3 if conservative else 8)
             and has_stylized_art_signal
+            and best_fluff_val < 0.90
         )
     )
     siglip_fluff_triggered = (
@@ -1412,7 +1377,7 @@ def _classify_stage3b_verdict(
     )
     if (
         siglip_fluff_triggered
-        and best_fluff_key != "doll_or_figurine"
+        and best_fluff_key not in {"doll_or_figurine", "merch_on_desk"}
         and not is_strong_cg_override
     ):
         return TriageVerdict(
