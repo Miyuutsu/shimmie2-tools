@@ -1005,14 +1005,17 @@ def _apply_to_artists_db(
     updated = 0
     with sqlite3.connect(db_path) as conn:
         conn.execute(f"CREATE TABLE IF NOT EXISTS data ({c0} TEXT, {c1} TEXT)")
-        existing_rows = {
-            str(r[0]).strip().lower(): (str(r[1]).strip().lower() if r[1] else "")
-            for r in conn.execute(f"SELECT {c0}, {c1} FROM data")
-            if r and r[0] and str(r[0]).strip()
-        }
+        existing_rows: dict[str, str] = {}
+        existing_rowids: dict[str, list[int]] = defaultdict(list)
+        for rowid, raw_a, raw_fixed in conn.execute(f"SELECT rowid, {c0}, {c1} FROM data"):
+            if not raw_a or not str(raw_a).strip():
+                continue
+            key = str(raw_a).strip().lower()
+            existing_rows[key] = str(raw_fixed).strip().lower() if raw_fixed else ""
+            existing_rowids[key].append(int(rowid))
 
         to_insert: list[tuple[str, str]] = []
-        to_update: list[tuple[str, str]] = []
+        to_update: list[tuple[str, int]] = []
         for alias, _, _, _, _ in new_or_updated:
             resolved_canon = _resolve_chain(alias, final_map)
             if resolved_canon == alias:
@@ -1020,14 +1023,15 @@ def _apply_to_artists_db(
             if alias not in existing_rows:
                 to_insert.append((alias, resolved_canon))
             elif overwrite and existing_rows[alias] != resolved_canon:
-                to_update.append((resolved_canon, alias))
+                for rid in existing_rowids[alias]:
+                    to_update.append((resolved_canon, rid))
 
         if to_insert:
             conn.executemany(f"INSERT INTO data ({c0}, {c1}) VALUES (?, ?)", to_insert)
             inserted = len(to_insert)
         if to_update:
             conn.executemany(
-                f"UPDATE data SET {c1} = ? WHERE LOWER(TRIM({c0})) = ?",
+                f"UPDATE data SET {c1} = ? WHERE rowid = ?",
                 to_update,
             )
             updated = len(to_update)

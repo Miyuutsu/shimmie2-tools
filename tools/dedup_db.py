@@ -11,7 +11,7 @@ import numpy as np
 import psycopg2
 import psycopg2.extras
 import tqdm
-from PIL import Image
+from PIL import Image, ImageFilter
 
 from functions.common import DB_DIR, VIDEO_EXTS
 from functions.db_cache import (
@@ -330,7 +330,7 @@ def _find_downscales(
     args,
 ) -> dict[int, tuple[int, int, int, int, int, int, str]]:
     """Pass 2: Detects downscaled copies per artist (or globally with --global-scan)."""
-    max_hamming = max(0, int(getattr(args, "max_hamming", 3)))
+    max_hamming = max(0, int(getattr(args, "max_hamming", 1)))
     min_area_ratio = float(getattr(args, "min_area_ratio", 1.25))
     max_ratio_diff = float(getattr(args, "max_ratio_diff", 0.025))
     artist_filter = (getattr(args, "artist", "") or "").strip().lower()
@@ -422,6 +422,201 @@ def _find_downscales(
     return resolved
 
 
+CENSORED_TAGS = (
+    "censored",
+    "mosaic_censoring",
+    "bar_censor",
+    "novelty_censor",
+    "convenient_censoring",
+)
+
+
+def _filter_censor_conflicts(
+    pg_conn,
+    pairs: dict[int, tuple[int, int, int, int, int, int, str]],
+) -> tuple[dict[int, tuple[int, int, int, int, int, int, str]], int]:
+    """Rejects pairs where a censored master would replace an uncensored or non-censored small post."""
+    if not pairs:
+        return {}, 0
+
+    watch_tags = ("uncensored", *CENSORED_TAGS)
+    all_ids = list({*pairs.keys(), *(info[0] for info in pairs.values())})
+    uncensored_ids: set[int] = set()
+    censored_ids: set[int] = set()
+    mosaic_ids: set[int] = set()
+    bar_ids: set[int] = set()
+
+    with pg_conn.cursor() as cur:
+        cur.execute("SELECT tag, id FROM tags WHERE tag = ANY(%s)", (list(watch_tags),))
+        tag_map = {str(t): int(tid) for t, tid in cur.fetchall()}
+        if not tag_map:
+            return pairs, 0
+
+        unc_tid = tag_map.get("uncensored")
+        mosaic_tid = tag_map.get("mosaic_censoring")
+        bar_tid = tag_map.get("bar_censor")
+        cen_tids = {tag_map[t] for t in CENSORED_TAGS if t in tag_map}
+        watch_tids = list(tag_map.values())
+
+        for i in range(0, len(all_ids), 10000):
+            chunk = all_ids[i : i + 10000]
+            cur.execute(
+                """
+                SELECT image_id, tag_id
+                FROM image_tags
+                WHERE image_id = ANY(%s)
+                  AND tag_id = ANY(%s)
+                """,
+                (chunk, watch_tids),
+            )
+            for iid, tid in cur.fetchall():
+                iid_int, tid_int = int(iid), int(tid)
+                if unc_tid is not None and tid_int == unc_tid:
+                    uncensored_ids.add(iid_int)
+                elif tid_int in cen_tids:
+                    censored_ids.add(iid_int)
+                    if mosaic_tid is not None and tid_int == mosaic_tid:
+                        mosaic_ids.add(iid_int)
+                    elif bar_tid is not None and tid_int == bar_tid:
+                        bar_ids.add(iid_int)
+
+    kept: dict[int, tuple[int, int, int, int, int, int, str]] = {}
+    rejected = 0
+    for sid, info in pairs.items():
+        mid = info[0]
+        small_unc = sid in uncensored_ids
+        master_unc = mid in uncensored_ids
+        small_cen = sid in censored_ids
+        master_cen = mid in censored_ids
+        censor_style_clash = (sid in mosaic_ids and mid in bar_ids and sid not in bar_ids) or (
+            sid in bar_ids and mid in mosaic_ids and sid not in mosaic_ids
+        )
+
+        if (small_unc and not master_unc) or (master_cen and not small_cen) or censor_style_clash:
+            rejected += 1
+            continue
+        kept[sid] = info
+
+    if rejected:
+        print(
+            f"  -> Censor-conflict guard rejected {rejected:,} pair(s) "
+            f"(protecting uncensored/non-censored small posts from censored masters)."
+        )
+    return kept, rejected
+
+
+def _load_verify_rgb_thumb(thumb_path: Path) -> np.ndarray | None:
+    """Loads a thumbnail as a lightly smoothed 128x128 interior RGB float32 array for pixel diffing."""
+    try:
+        with Image.open(thumb_path) as im:
+            if im.mode in ("RGBA", "LA") or "transparency" in im.info:
+                rgba = im.convert("RGBA")
+                canvas = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                canvas.alpha_composite(rgba)
+                rgb = canvas.convert("RGB")
+            else:
+                rgb = im.convert("RGB")
+            resized = rgb.resize((136, 136), Image.Resampling.BILINEAR)
+            smoothed = resized.filter(ImageFilter.GaussianBlur(radius=0.8))
+            cropped = smoothed.crop((4, 4, 132, 132))
+            return np.asarray(cropped, dtype=np.float32)
+    except Exception:
+        return None
+
+
+def _verify_downscale_pairs_rgb(
+    dhash_conn: sqlite3.Connection,
+    thumbs_dir: Path,
+    pairs: dict[int, tuple[int, int, int, int, int, int, str]],
+    *,
+    threads: int,
+    max_mae: float,
+    max_block_diff: float,
+) -> tuple[
+    dict[int, tuple[int, int, int, int, int, int, str]],
+    dict[int, tuple[float, float]],
+    int,
+]:
+    """Pass 2B: Verifies candidate dHash pairs with global RGB MAE and worst 8x8 local block MAE."""
+    if not pairs:
+        return {}, {}, 0
+
+    print(
+        f"\n=== Pass 2B: RGB Pixel Verification "
+        f"(max_mae={max_mae:.2f}, max_block_diff={max_block_diff:.2f}) ==="
+    )
+
+    all_ids = list({*pairs.keys(), *(info[0] for info in pairs.values())})
+    hash_map: dict[int, str] = {}
+    for i in range(0, len(all_ids), 900):
+        chunk = all_ids[i : i + 900]
+        placeholders = ",".join(["?"] * len(chunk))
+        for iid, hsh in dhash_conn.execute(
+            f"SELECT image_id, image_hash FROM image_dhashes WHERE image_id IN ({placeholders})",
+            chunk,
+        ):
+            hash_map[int(iid)] = str(hsh).strip().lower()
+
+    by_master: dict[int, list[int]] = defaultdict(list)
+    for small_id, (master_id, *_) in pairs.items():
+        by_master[master_id].append(small_id)
+
+    # Sort masters by hash for better sequential HDD locality in data/thumbs/p1/p2/
+    master_tasks = sorted(by_master.items(), key=lambda kv: hash_map.get(kv[0], ""))
+
+    def _check_master_group(
+        item: tuple[int, list[int]],
+    ) -> list[tuple[int, bool, float, float]]:
+        master_id, small_ids = item
+        m_hash = hash_map.get(master_id)
+        if not m_hash:
+            return [(sid, False, 255.0, 255.0) for sid in small_ids]
+        m_arr = _load_verify_rgb_thumb(thumbs_dir / m_hash[0:2] / m_hash[2:4] / m_hash)
+        if m_arr is None:
+            return [(sid, False, 255.0, 255.0) for sid in small_ids]
+
+        results: list[tuple[int, bool, float, float]] = []
+        for sid in small_ids:
+            s_hash = hash_map.get(sid)
+            if not s_hash:
+                results.append((sid, False, 255.0, 255.0))
+                continue
+            s_arr = _load_verify_rgb_thumb(thumbs_dir / s_hash[0:2] / s_hash[2:4] / s_hash)
+            if s_arr is None:
+                results.append((sid, False, 255.0, 255.0))
+                continue
+
+            abs_diff = np.abs(s_arr - m_arr)
+            global_mae = float(abs_diff.mean())
+            worst_block = float(abs_diff.reshape(16, 8, 16, 8, 3).mean(axis=(1, 3, 4)).max())
+            passed = global_mae <= max_mae and worst_block <= max_block_diff
+            results.append((sid, passed, global_mae, worst_block))
+        return results
+
+    verified: dict[int, tuple[int, int, int, int, int, int, str]] = {}
+    rgb_metrics: dict[int, tuple[float, float]] = {}
+    rejected = 0
+
+    with (
+        ThreadPoolExecutor(max_workers=threads) as pool,
+        tqdm.tqdm(total=len(pairs), desc="Verifying RGB pixels", unit="pair") as pbar,
+    ):
+        for group_res in pool.map(_check_master_group, master_tasks):
+            for sid, passed, mae, blk in group_res:
+                if passed:
+                    verified[sid] = pairs[sid]
+                    rgb_metrics[sid] = (mae, blk)
+                else:
+                    rejected += 1
+            pbar.update(len(group_res))
+
+    print(
+        f"  -> Verified {len(verified):,} true downscale(s) "
+        f"(rejected {rejected:,} tone-shift/variant false positive(s))."
+    )
+    return verified, rgb_metrics, rejected
+
+
 def _merge_downscales_to_masters(
     pg_conn,
     dhash_conn: sqlite3.Connection,
@@ -486,6 +681,21 @@ def _merge_downscales_to_masters(
             if master_id not in meta_map:
                 continue
             m_src, m_rating, m_tags = meta_map[master_id]
+            skip_merge_tags = {"tagme"}
+            censor_merge_tags = {
+                "censored",
+                "mosaic_censoring",
+                "bar_censor",
+                "blur_censor",
+                "light_censor",
+                "heart_censor",
+                "novelty_censor",
+            }
+            if "uncensored" in m_tags:
+                skip_merge_tags |= censor_merge_tags
+            elif m_tags & censor_merge_tags:
+                skip_merge_tags.add("uncensored")
+
             incoming_tags: list[str] = []
             best_src = (m_src or "").strip()
             best_rating = (m_rating or "").strip().lower()
@@ -495,7 +705,7 @@ def _merge_downscales_to_masters(
                     continue
                 s_src, s_rating, s_tags = meta_map[sid]
                 incoming_tags.extend(
-                    t for t in s_tags if not t.startswith("triage:") and t not in {"tagme"}
+                    t for t in s_tags if not t.startswith("triage:") and t not in skip_merge_tags
                 )
                 s_src_clean = (s_src or "").strip()[:255]
                 if s_src_clean and (
@@ -719,19 +929,44 @@ def run_dedup_db(args) -> None:
             return
 
         pairs = _find_downscales(pg_conn, dhash_conn, args)
+        pairs, censor_rejected = _filter_censor_conflicts(pg_conn, pairs)
+        verify_rgb = not bool(getattr(args, "no_verify_rgb", False))
+        rgb_metrics: dict[int, tuple[float, float]] = {}
+        rgb_rejected = 0
+        if verify_rgb and pairs:
+            threads = getattr(args, "threads", max(1, (os.cpu_count() or 1) // 2))
+            max_mae = float(getattr(args, "max_mae", 1.5))
+            max_block_diff = float(getattr(args, "max_block_diff", 2.0))
+            pairs, rgb_metrics, rgb_rejected = _verify_downscale_pairs_rgb(
+                dhash_conn,
+                thumbs_dir,
+                pairs,
+                threads=threads,
+                max_mae=max_mae,
+                max_block_diff=max_block_diff,
+            )
+
         mode_lbl = "DRY RUN" if dry_run else "LIVE APPLY"
 
         with log_path.open("w", encoding="utf-8") as log_f:
             log_f.write(f"=== SHIMMIE2 DEDUP-DB REPORT ({mode_lbl}) ===\n")
             log_f.write(f"Downscale Tag:  {downscale_tag}\n")
-            log_f.write(f"Matched Pairs:  {len(pairs):,}\n\n")
+            log_f.write(f"Matched Pairs:  {len(pairs):,}\n")
+            log_f.write(f"Censor Guard:   {censor_rejected:,} rejected\n")
+            if verify_rgb:
+                log_f.write(f"RGB Rejected:   {rgb_rejected:,}\n")
+            log_f.write("\n")
 
             for small_id, (master_id, sw, sh, mw, mh, dist, artist) in sorted(
                 pairs.items(), key=lambda kv: (kv[1][6], kv[1][0], kv[0])
             ):
+                rgb_part = ""
+                if small_id in rgb_metrics:
+                    mae, blk = rgb_metrics[small_id]
+                    rgb_part = f" | mae={mae:.2f} | block={blk:.2f}"
                 log_f.write(
                     f"[DOWNSCALE] small_id={small_id} ({sw}x{sh}) -> "
-                    f"master_id={master_id} ({mw}x{mh}) | dhash={dist} | artist={artist}\n"
+                    f"master_id={master_id} ({mw}x{mh}) | dhash={dist}{rgb_part} | artist={artist}\n"
                 )
 
             if not dry_run and pairs:

@@ -1414,6 +1414,11 @@ def _classify_stage3b_verdict(
             )
         )
     )
+    ignored_siglip_keys = (
+        {"doll_or_figurine", "merch_on_desk", "irl_photo"}
+        if conservative
+        else {"doll_or_figurine", "merch_on_desk"}
+    )
     siglip_fluff_triggered = (
         (fluff_sum >= 0.75 and best_fluff_val >= 0.50 and best_fluff_val > best_keep_val)
         if conservative
@@ -1421,7 +1426,7 @@ def _classify_stage3b_verdict(
     )
     if (
         siglip_fluff_triggered
-        and best_fluff_key not in {"doll_or_figurine", "merch_on_desk"}
+        and best_fluff_key not in ignored_siglip_keys
         and not is_strong_cg_override
         and not is_drawn_ui_override
     ):

@@ -395,6 +395,101 @@ def _clear_triage_tags(pg_conn, tag_prefix: str, *, clear_cache: bool = False) -
             )
 
 
+def _unflag_triage_tags(
+    pg_conn,
+    tag_prefix: str,
+    safe_tags: list[str],
+    *,
+    dry_run: bool = False,
+) -> None:
+    """Strips <tag_prefix>:fluff* tags from any post carrying one of safe_tags."""
+    fluff_pattern = f"{tag_prefix}:fluff%"
+    with pg_conn.cursor() as cur:
+        cur.execute("SELECT tag, id FROM tags WHERE tag = ANY(%s)", (safe_tags,))
+        found_safe = dict(cur.fetchall())
+        missing = [t for t in safe_tags if t not in found_safe]
+        if missing:
+            print(f"[!] Not found in PostgreSQL (ignored): {', '.join(missing)}")
+        if not found_safe:
+            print("[!] None of the specified --unflag-tag values exist in PostgreSQL.")
+            return
+
+        cur.execute("SELECT id FROM tags WHERE tag LIKE %s", (fluff_pattern,))
+        fluff_tids = [int(r[0]) for r in cur.fetchall()]
+        if not fluff_tids:
+            print(f"[✓] No '{fluff_pattern}' tags found in PostgreSQL.")
+            return
+
+        safe_tids = list(found_safe.values())
+        if dry_run:
+            cur.execute(
+                """
+                SELECT COUNT(DISTINCT it.image_id), COUNT(*)
+                FROM image_tags it
+                WHERE it.tag_id = ANY(%s)
+                  AND EXISTS (
+                      SELECT 1
+                      FROM image_tags it_s
+                      WHERE it_s.image_id = it.image_id
+                        AND it_s.tag_id = ANY(%s)
+                  )
+                """,
+                (fluff_tids, safe_tids),
+            )
+            post_cnt, link_cnt = cur.fetchone()
+            print(
+                f"[DRY RUN] Would unflag {post_cnt:,} post(s) "
+                f"({link_cnt:,} '{fluff_pattern}' tag links) matching: {', '.join(found_safe)}"
+            )
+            return
+
+        cur.execute(
+            """
+            DELETE FROM image_tags it
+            WHERE it.tag_id = ANY(%s)
+              AND EXISTS (
+                  SELECT 1
+                  FROM image_tags it_s
+                  WHERE it_s.image_id = it.image_id
+                    AND it_s.tag_id = ANY(%s)
+              )
+            RETURNING it.image_id, it.tag_id
+            """,
+            (fluff_tids, safe_tids),
+        )
+        deleted = cur.fetchall()
+        if not deleted:
+            print(f"[✓] No '{fluff_pattern}' posts matched: {', '.join(found_safe)}")
+            return
+
+        unflagged_ids = sorted({int(r[0]) for r in deleted})
+        touched_tids = {int(r[1]) for r in deleted}
+        recalculate_tag_counts(cur, touched_tids, prune_orphans=True)
+        pg_conn.commit()
+
+    if TRIAGE_DB_STATE_PATH.is_file():
+        now_iso = datetime.now(UTC).isoformat()
+        reason = f"unflagged_by_tag ({','.join(sorted(found_safe))})"
+        with sqlite3.connect(TRIAGE_DB_STATE_PATH) as conn:
+            for i in range(0, len(unflagged_ids), 900):
+                chunk = unflagged_ids[i : i + 900]
+                placeholders = ",".join(["?"] * len(chunk))
+                conn.execute(
+                    f"""
+                    UPDATE triaged_posts
+                    SET category = 'KEEP', stage = 'Manual (Unflag)', reason = ?, checked_at = ?
+                    WHERE image_id IN ({placeholders})
+                    """,
+                    (reason, now_iso, *chunk),
+                )
+            conn.commit()
+
+    print(
+        f"[✓] Unflagged {len(unflagged_ids):,} post(s) "
+        f"({len(deleted):,} '{fluff_pattern}' tag links removed) matching: {', '.join(sorted(found_safe))}"
+    )
+
+
 def run_triage_db(args) -> None:
     """Main CLI entry point for triage-db."""
     print("=== Shimmie2 Board-Wide Non-Destructive Triage ===")
@@ -406,8 +501,21 @@ def run_triage_db(args) -> None:
     tag_prefix = (getattr(args, "tag_prefix", "triage") or "triage").strip().lower().rstrip(":")
     clear_tags = bool(getattr(args, "clear_tags", False))
     clear_cache = bool(getattr(args, "clear_cache", False))
+    unflag_tags = _parse_tag_csv(getattr(args, "unflag_tag", ""))
 
     pg_conn = psycopg2.connect(**db_config)
+    if unflag_tags:
+        try:
+            _unflag_triage_tags(
+                pg_conn,
+                tag_prefix,
+                unflag_tags,
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+        finally:
+            pg_conn.close()
+        return
+
     if clear_tags or clear_cache:
         try:
             if clear_tags:

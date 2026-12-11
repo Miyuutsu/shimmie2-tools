@@ -871,6 +871,11 @@ def _add_triage_db_parser(subparsers) -> None:
         help="Re-evaluate posts already recorded in database/triage_db_state.db",
     )
     parser.add_argument(
+        "--unflag-tag",
+        default="",
+        help="Comma-separated tags to protect: strips <tag-prefix>:fluff* from matching posts and exits",
+    )
+    parser.add_argument(
         "--clear-tags",
         action="store_true",
         help="Remove all <tag-prefix>:* tags from Postgres and reset triaged_posts (preserves GPU cache), then exit",
@@ -921,14 +926,31 @@ def _add_dedup_db_parser(subparsers) -> None:
     parser.add_argument(
         "--max-hamming",
         type=int,
-        default=3,
-        help="Maximum 64-bit dHash Hamming distance for a match (Default: 3)",
+        default=1,
+        help="Maximum 64-bit dHash Hamming distance for a match (Default: 1)",
     )
     parser.add_argument(
         "--min-area-ratio",
         type=float,
         default=1.25,
         help="Minimum pixel area ratio (large / small) to flag as downscale (Default: 1.25)",
+    )
+    parser.add_argument(
+        "--max-mae",
+        type=float,
+        default=1.5,
+        help="Max global 0-255 RGB MAE for thumbnail verification (Default: 1.5)",
+    )
+    parser.add_argument(
+        "--max-block-diff",
+        type=float,
+        default=2.0,
+        help="Max worst 8x8 local RGB block MAE to reject censor bars/alts (Default: 2.0)",
+    )
+    parser.add_argument(
+        "--no-verify-rgb",
+        action="store_true",
+        help="Disable RGB pixel verification and trust raw dHash matches only",
     )
     parser.add_argument(
         "--max-ratio-diff",
