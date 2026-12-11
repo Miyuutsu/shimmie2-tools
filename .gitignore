@@ -22,6 +22,7 @@ database/triage_db_state.db*
 !requirements.txt
 *.md
 !README.md
+!CHEATSHEET.md
 
 # Python files and environment stuff
 *.pyc
