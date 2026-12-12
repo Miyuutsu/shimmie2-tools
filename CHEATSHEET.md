@@ -8,7 +8,7 @@ Running `./shimmie_tool.py` automatically enters `./venv` (or creates it with `u
 
 ---
 
-## 1. Command Map (26 Commands)
+## 1. Command Map (27 Commands)
 
 ### Import & Export Pipeline (Disk <-> Shimmie2)
 | Command | Purpose |
@@ -38,6 +38,7 @@ Running `./shimmie_tool.py` automatically enters `./venv` (or creates it with `u
 | :--- | :--- |
 | `mine-artists` | Mines `alias -> canonical` artist mappings into `database/artists.db` from Postgres URLs, co-occurrence, `wiki_pages`, and Danbooru API (`--danbooru-api`). |
 | `mine-characters` | Syncs Danbooru character/series aliases and `series -> series` implications (`--include-series-implications`) into `tagmap.db` & `characters.db`. |
+| `sync-booru` | Batch-validates unknown unprefixed DB tags (`--validate-tags`) into `artists.db`/`characters.db`/`tagmap.db` and hydrates booru posts into `posts_cache.db` (`--hydrate-posts`) across Danbooru/Gelbooru/Yande.re/Konachan (+ optional Sankaku). |
 | `add-rule` | Adds a single artist alias (`artists.db`) or tag mapping (`tagmap.db`) with validation, chain flattening, and optional live `--apply`. |
 | `fix-map` | Repairs `tagmap.db` / CSV maps (`--strip-drops`, breaks 2-cycles & alias-implication loops, flattens chains) and `--revert`s poisoned DB tags via `tag_histories`. |
 | `tag-dump` | Dumps low-frequency Postgres tags (`<= --min`) to CSV/`tagmap.db`, auto-marking rare ones `_DROP_`. |
@@ -59,12 +60,12 @@ Running `./shimmie_tool.py` automatically enters `./venv` (or creates it with `u
 - `tag_rating_dominant.db` — Per-tag rating weights (`make-csv`, `update-ratings`, `repair-db`).
 
 **Private / local board state (keep out of public repos):**
-- `posts_cache.db` — Local booru metadata cache (`make-csv --update-cache`, `triage` Stage 1 MD5 check, `update-tags --from-cache`).
+- `posts_cache.db` — Local booru metadata cache (`make-csv --update-cache`, `sync-booru --hydrate-posts`, `triage` Stage 1 MD5 check, `update-tags --from-cache`).
 - `triage_db_state.db` — Compressed GPU EVA02/SigLIP scores (`triage_scores`) and checkpoints (`triaged_posts`).
 - `dhash_index.db` — 64-bit thumbnail dHashes (`image_dhashes`) and matched duplicate pairs (`downscale_pairs`).
 - `timeline_index.db` — Chronological per-artist timestamps indexed by `prep-paid` for `sync-pools`.
 - `staging_state.db` — Local staging file paths and completed artist units (`prep-paid`, `triage`, `cleanup-paid`).
-- `danbooru_wiki_cache.db` — Cached Danbooru API responses for `mine-artists` & `mine-characters` (auto-regenerable).
+- `danbooru_wiki_cache.db` — Cached Danbooru/booru API aliases, tag categories, and post-hydration status for `mine-artists`, `mine-characters`, & `sync-booru` (auto-regenerable).
 
 ---
 
@@ -149,6 +150,9 @@ Run in this order so split aliases unify before `dedup-db`, and duplicates are p
 ./shimmie_tool.py mine-characters --include-series-implications --dry-run
 ./shimmie_tool.py mine-characters --include-series-implications
 
+./shimmie_tool.py sync-booru --validate-tags --dry-run
+./shimmie_tool.py sync-booru --validate-tags
+
 # Fast pass for newly added alias rewrites (seconds), or full pass for parent series propagation
 ./shimmie_tool.py curate-db --rewrites-only --dry-run
 ./shimmie_tool.py curate-db --rewrites-only
@@ -196,6 +200,7 @@ grep '^\[DOWNSCALE\]' logs/dedup_db_dry_run.log | sort -t'=' -k5,5gr | head -n 2
 
 ### Step 5: Pure-CPU Mistag Audit & Tag Fill (`update-tags`)
 ```bash
+./shimmie_tool.py sync-booru --hydrate-posts --only-tagme --post-limit 0 --api-delay 0.3
 ./shimmie_tool.py update-tags --from-triage-cache --flag-mistagged --fill-characters --dry-run
 ./shimmie_tool.py update-tags --from-cache --only-tagme --dry-run
 ```
@@ -229,3 +234,4 @@ grep '^\[DOWNSCALE\]' logs/dedup_db_dry_run.log | sort -t'=' -k5,5gr | head -n 2
 - **`--clear-tags` vs. `--clear-cache`:** On both `triage-db` and `dedup-db`, `--clear-tags` strips `triage:*` tags from Postgres while **preserving** the expensive SQLite caches (`triage_scores` and `image_dhashes`). Only add `--clear-cache` to force a full recompute.
 - **Staging `triage` reset ladder:** `--reset` restores files while keeping `# Verdict:` sidecars; `--retriage` restores and re-evaluates on CPU; `--full-reset` / `--full-retriage` wipe sidecars and force fresh GPU inference.
 - **`--xattr` vs. `--xattr-read`:** `--xattr` reads and caches hashes in filesystem xattrs (writes auto-disabled during `--dry-run`); `--xattr-read` only reads existing xattrs without writing.
+- **`sync-booru` credentials & resume:** Danbooru lookups work anonymously; Gelbooru requires `GELBOORU_USER_ID` / `GELBOORU_API_KEY` (or `[sync-booru]` in `shimmie_tools.toml`). Stage B commits every `--chunk-size` posts (default `100`) and logs hits/misses in `booru_post_hydrations`, so `Ctrl+C` is safe and re-runs resume automatically (use `--min-id` to scope recent imports).

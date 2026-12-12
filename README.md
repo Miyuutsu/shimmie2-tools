@@ -4,7 +4,7 @@ A modular Python CLI suite (`shimmie_tool.py`) for staging, AI-triaging, dedupli
 
 ---
 
-## ✨ Commands (26 Subcommands)
+## ✨ Commands (27 Subcommands)
 
 Run `./shimmie_tool.py --help-all` for full options on every subcommand. Persistent defaults can be configured in `shimmie_tools.toml` (see `shimmie_tools.toml.example`).
 
@@ -36,6 +36,7 @@ Run `./shimmie_tool.py --help-all` for full options on every subcommand. Persist
 ### Dictionaries & Mapping Utilities
 - **`mine-artists`**: Mines `alias -> canonical` artist mappings into `database/artists.db` from PostgreSQL URLs, co-occurrence, `wiki_pages`, Danbooru dumps, and the Danbooru API (`--danbooru-api`, cached in `danbooru_wiki_cache.db`).
 - **`mine-characters`**: Syncs Danbooru character/series aliases and `series -> series` implications (`--include-series-implications`) into `database/tagmap.db` and `database/characters.db`.
+- **`sync-booru`**: Two-stage upstream booru synchronizer across Danbooru, Gelbooru, Yande.re, Konachan, and opt-in Sankaku—batch-validating unknown unprefixed DB tags into `artists.db` / `characters.db` / `tagmap.db` (`--validate-tags`, with Danbooru General/Meta homonym vetoes) and hydrating missing/tagme booru posts into `posts_cache.db` in resumable chunks (`--hydrate-posts`).
 - **`add-rule`**: One-off CLI editor to add a single artist alias (`artists.db`) or tag rule (`tagmap.db`) with safety checks, chain flattening, and optional immediate `--apply`.
 - **`fix-map`**: Audits and repairs `tagmap.db` or CSV maps—stripping `_DROP_` bloat (`--strip-drops`), breaking 2-cycles and alias-implication loops, flattening multi-hop chains, and optionally reverting poisoned DB tags via `tag_histories` (`--revert`).
 - **`generate-db-map`**: Mines 1:1 synonym mappings and prefix rescues by diffing a target batch tag against a reference tag in PostgreSQL.
@@ -131,6 +132,19 @@ Pass `--xattr` (read/write) or `--xattr-read` (read-only) to cache validated MD5
 ./shimmie_tool.py curate-db --rewrites-only --dry-run
 ./shimmie_tool.py curate-db --rewrites-only
 
+# Sync Danbooru/Gelbooru artist, character & series metadata, then fast-curate rewritten tags
+./shimmie_tool.py mine-artists --danbooru-api
+./shimmie_tool.py mine-characters --include-series-implications
+./shimmie_tool.py sync-booru --validate-tags --dry-run
+./shimmie_tool.py sync-booru --validate-tags
+./shimmie_tool.py curate-db --rewrites-only --dry-run
+./shimmie_tool.py curate-db --rewrites-only
+
+# Hydrate tagme/uncached booru posts into posts_cache.db (checkpointed), then apply to Postgres
+./shimmie_tool.py sync-booru --hydrate-posts --only-tagme --post-limit 0 --api-delay 0.3
+./shimmie_tool.py update-tags --from-cache --only-tagme --dry-run
+./shimmie_tool.py update-tags --from-cache --only-tagme
+
 # Detect & merge downscales + same-res re-encodes, then purge and prune caches
 ./shimmie_tool.py dedup-db --include-same-res --dry-run
 ./shimmie_tool.py dedup-db --include-same-res --skip-index --merge-to-master
@@ -165,7 +179,7 @@ shimmie2-tools/
 │   ├── tag_rating_dominant.db     # [Shareable] Tag rating weights
 │   ├── tagmap.db                  # [Shareable] Dynamic sidecar -> canonical tag mappings
 │   ├── posts_cache.db             # [Local] Booru/post metadata cache (external download + local updates)
-│   ├── danbooru_wiki_cache.db     # [Local] Cached Danbooru API alias/implication responses (auto-created)
+│   ├── danbooru_wiki_cache.db     # [Local] Cached Danbooru/booru API aliases, tag categories & hydration log (auto-created) Danbooru API alias/implication responses (auto-created)
 │   ├── dhash_index.db             # [Private] Perceptual thumbnail dHashes & pairs (auto-created)
 │   ├── triage_db_state.db         # [Private] Cached GPU triage scores & checkpoints (auto-created)
 │   ├── timeline_index.db          # [Private] Chronological paid-media index for sync-pools (auto-created)
@@ -187,9 +201,9 @@ shimmie2-tools/
 │   ├── fix_map.py                 ├── generate_db_map.py       ├── importer.py
 │   ├── mine_artists.py            ├── mine_characters.py       ├── prep_paid.py
 │   ├── purge.py                   ├── regen_thumbs.py          ├── repair_db.py
-│   ├── status.py                  ├── sync_pools.py            ├── tag_dump.py
-│   ├── triage.py                  ├── triage_db.py             ├── update_ratings.py
-│   ├── update_tags.py             └── verify_disk.py
+│   ├── status.py                  ├── sync_booru.py            ├── sync_pools.py
+│   ├── tag_dump.py                ├── triage.py                ├── triage_db.py
+│   ├── update_ratings.py          ├── update_tags.py           └── verify_disk.py
 ├── shimmie_tools.toml.example     # Sample config file (copy to gitignored shimmie_tools.toml)
 ├── tag_groups.json                # Danbooru tag hierarchy for parent expansion & curation
 ├── pyproject.toml                 # Project metadata & Ruff configuration

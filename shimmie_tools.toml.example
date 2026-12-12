@@ -40,3 +40,9 @@ prune_empty = true
 [export-posts]
 link_mode = "symlink"      # symlink | hardlink | copy
 layout = "flat"            # flat | by-artist
+
+[sync-booru]
+gelbooru_user_id = "YOUR_USER_ID"
+gelbooru_api_key = "YOUR_API_KEY"
+# danbooru_user = "..."
+# danbooru_key = "..."

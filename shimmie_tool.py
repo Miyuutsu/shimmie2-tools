@@ -1565,6 +1565,121 @@ def _add_mine_characters_parser(subparsers) -> None:
     )
 
 
+def _add_sync_booru_parser(subparsers) -> None:
+    """Adds the sync-booru command."""
+    parser = subparsers.add_parser(
+        "sync-booru",
+        help="Validate unknown unprefixed tags (Stage A) and hydrate booru posts into posts_cache.db (Stage B)",
+        formatter_class=ColorHelpFormatter,
+    )
+    parser.add_argument("--spath", required=True, help="Path to Shimmie2 root")
+    parser.add_argument(
+        "--validate-tags",
+        action="store_true",
+        help="Stage A: batch-validate unknown unprefixed DB tags against booru tag APIs (Default if no stage set)",
+    )
+    parser.add_argument(
+        "--hydrate-posts",
+        action="store_true",
+        help="Stage B: fetch typed booru post metadata into posts_cache.db and harvest new artists/characters/series",
+    )
+    parser.add_argument(
+        "--sources",
+        default="danbooru,gelbooru,yandere,konachan",
+        help='Comma-separated booru priority order (Default: "danbooru,gelbooru,yandere,konachan")',
+    )
+    parser.add_argument(
+        "--include-sankaku",
+        action="store_true",
+        help="Opt-in to querying Sankaku capi-v2 after Danbooru/Gelbooru (slower rate limit)",
+    )
+    parser.add_argument(
+        "--all-unprefixed",
+        action="store_true",
+        help="In Stage A, validate all unknown unprefixed DB tags (not just tags on booru-sourced posts)",
+    )
+    parser.add_argument(
+        "--min-posts",
+        type=int,
+        default=1,
+        help="Minimum DB post count for Stage A candidate tags (Default: 1)",
+    )
+    parser.add_argument(
+        "--tag-limit",
+        type=int,
+        default=0,
+        help="Max unknown tags to query in Stage A (Default: 0 = unlimited)",
+    )
+    parser.add_argument(
+        "--post-limit",
+        type=int,
+        default=500,
+        help="Max booru posts to hydrate per run in Stage B (Default: 500; 0 = unlimited)",
+    )
+    parser.add_argument(
+        "--min-id",
+        type=int,
+        default=0,
+        help="In Stage B, only hydrate posts with Shimmie2 image ID >= N (Default: 0 = all)",
+    )
+    parser.add_argument(
+        "--only-tagme",
+        action="store_true",
+        help="In Stage B, prioritize booru posts carrying artist:tagme, series:tagme, tagme, or non-original character:tagme",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=100,
+        help="Stage B checkpoint commit size in posts (Default: 100)",
+    )
+    parser.add_argument(
+        "--api-delay",
+        type=float,
+        default=0.4,
+        help="Seconds to pause between HTTP requests (Default: 0.4)",
+    )
+    parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Ignore cached tag categories and previous hydration misses in danbooru_wiki_cache.db",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow updating existing character series and tagmap.db rows",
+    )
+    parser.add_argument(
+        "--danbooru-user", default=None, help="Optional Danbooru username (or DANBOORU_USER env)"
+    )
+    parser.add_argument(
+        "--danbooru-key", default=None, help="Optional Danbooru API key (or DANBOORU_API_KEY env)"
+    )
+    parser.add_argument(
+        "--gelbooru-user-id",
+        default=None,
+        help="Gelbooru user_id for JSON API (or GELBOORU_USER_ID env)",
+    )
+    parser.add_argument(
+        "--gelbooru-api-key",
+        default=None,
+        help="Gelbooru api_key for JSON API (or GELBOORU_API_KEY env)",
+    )
+    parser.add_argument(
+        "--sankaku-token",
+        default=None,
+        help="Optional Sankaku bearer token (or SANKAKU_TOKEN env)",
+    )
+    parser.add_argument(
+        "-o", "--out", help="Output review CSV path (Defaults to logs/sync_booru[_dry_run].csv)"
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Write review CSV without modifying artists.db, characters.db, tagmap.db, or posts_cache.db",
+    )
+
+
 def _add_export_posts_parser(subparsers) -> None:
     """Adds the export-posts command."""
     parser = subparsers.add_parser(
@@ -1796,6 +1911,7 @@ def setup_parser():
     _add_triage_db_parser(subparsers)
     _add_export_posts_parser(subparsers)
     _add_mine_characters_parser(subparsers)
+    _add_sync_booru_parser(subparsers)
     _add_update_tags_parser(subparsers)
     _add_update_ratings_parser(subparsers)
 
@@ -1949,6 +2065,10 @@ def _dispatch(args, parser_csv) -> None:
         from tools import mine_characters
 
         mine_characters.run_mine_characters(args)
+    elif args.command == "sync-booru":
+        from tools import sync_booru
+
+        sync_booru.run_sync_booru(args)
     elif args.command == "export-posts":
         from tools import export_posts
 
