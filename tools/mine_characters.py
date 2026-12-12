@@ -534,4 +534,13 @@ def run_mine_characters(args) -> None:
     if tagmap_entries:
         saved = save_tagmap_entries(tagmap_entries, TAGMAP_DB_PATH)
         print(f"[✓] Upserted {saved:,} rule(s) into {TAGMAP_DB_PATH.resolve()}.")
-    print("    Run `curate-db --rewrites-only` next to apply new aliases in PostgreSQL.")
+    has_implications = bool(char_inserts or char_updates) or any(
+        r[3] == "series_implication" for r in review_rows
+    )
+    if has_implications:
+        print(
+            "    Run full `curate-db --dry-run` / `curate-db` next to propagate new "
+            "character->series / series->series implications (`--rewrites-only` only applies aliases)."
+        )
+    else:
+        print("    Run `curate-db --rewrites-only` next to apply new aliases in PostgreSQL.")

@@ -24,7 +24,6 @@ STAGING_STATE_DB_PATH = DB_DIR / "staging_state.db"
 IMAGE_EXTS = {".jpg", ".jpeg", ".jpe", ".png", ".webp"}
 VIDEO_EXTS = {".gif", ".webm", ".mp4", ".flv", ".m4v", ".f4v", ".f4p", ".ogv"}
 
-MD5_REGEX = re.compile(r"(?<![a-fA-F0-9])[a-fA-F0-9]{32}(?![a-fA-F0-9])")
 _PATH_UNSAFE_RE = re.compile(r"[/\\\x00]+")
 
 _XATTR_MD5_KEY = "user.shimmie.md5"
@@ -289,13 +288,6 @@ def compute_hashes(
 def compute_md5(file_path: Path) -> str:
     """Calculates the MD5 hash of a file (using filesystem xattr cache if enabled)."""
     return compute_hashes(file_path, need_sha256=False)[0]
-
-
-def extract_or_compute_md5(file_path: Path) -> str:
-    """Extracts a 32-character hex MD5 from the filename stem if present, otherwise computes it."""
-    if match := MD5_REGEX.search(file_path.stem):
-        return match.group(0).lower()
-    return compute_md5(file_path)
 
 
 def sanitize_path_component(name: str, fallback: str = "unknown") -> str:

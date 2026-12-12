@@ -2,6 +2,7 @@
 
 import re
 import sqlite3
+from urllib.parse import urlparse
 
 import psycopg2
 import psycopg2.extras
@@ -21,6 +22,7 @@ from functions.source_resolver import (
     is_recognized_prefix,
     looks_like_yyyymmdd,
 )
+from functions.tags_curation import is_real_content_tag
 from tools.dedup_db import DHASH_INDEX_PATH
 from tools.importer import _resolve_user_id
 from tools.triage import TRUSTED_BOORU_TAGS
@@ -75,7 +77,6 @@ DIRECT_CREATOR_DOMAINS = (
     "fantia.jp",
     "patreon.com",
     "pawchive.pw",
-    "kemono.",
     "x.com",
     "twitter.com",
     "twimg.com",
@@ -91,8 +92,18 @@ DIRECT_CREATOR_DOMAINS = (
 
 
 def _is_direct_creator_url(url: str) -> bool:
-    low = url.lower()
-    return any(dom in low for dom in DIRECT_CREATOR_DOMAINS)
+    low = url.strip().lower()
+    if not low:
+        return False
+    try:
+        host = (urlparse(low if "://" in low else f"https://{low}").hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host.startswith("kemono.") or ".kemono." in host:
+        return True
+    return any(host == dom or host.endswith(f".{dom}") for dom in DIRECT_CREATOR_DOMAINS)
 
 
 def _load_non_pixiv_timeline_sources() -> dict[str, str]:
@@ -470,11 +481,13 @@ def _repair_sparse_ratings(
                     has_tagme = False
 
                     for tag in raw_tags or ():
-                        if not tag or tag.startswith(("booru:", "tagai:", "triage:")):
+                        if not tag:
                             continue
                         low = tag.lower()
                         if low == "tagme":
                             has_tagme = True
+                        if not is_real_content_tag(tag):
+                            continue
                         real_tag_count += 1
                         if is_recognized_prefix(tag):
                             continue

@@ -47,7 +47,7 @@ Run `./shimmie_tool.py --help-all` for full options on every subcommand. Persist
 
 ## 🧠 Requirements
 
-- **Python 3.10+** (`uv` recommended — `shimmie_tool.py` auto-bootstraps `./venv` via `uv` if missing)
+- **Python 3.13+** (`uv` recommended — `shimmie_tool.py` auto-bootstraps `./venv` via `uv` if missing)
 - **OS**: Linux (filesystem `user.shimmie.*` xattr caching works on ext4, btrfs, xfs, etc.)
 - **Database**: Shimmie2 backed by PostgreSQL
 - **GPU**: CUDA-capable GPU recommended for `triage`, `triage-db`, `auto-tag`, and `audit-ratings` (falls back to CPU)
@@ -61,7 +61,7 @@ Run `./shimmie_tool.py --help-all` for full options on every subcommand. Persist
 ## 💿 Installation & Configuration
 
 ```bash
-git clone [https://github.com/Miyuutsu/shimmie2-tools.git](https://github.com/Miyuutsu/shimmie2-tools.git)
+git clone https://github.com/Miyuutsu/shimmie2-tools.git
 cd shimmie2-tools
 uv venv venv
 source venv/bin/activate
@@ -129,16 +129,10 @@ Pass `--xattr` (read/write) or `--xattr-read` (read-only) to cache validated MD5
 # Sync Danbooru artist & character/series aliases, then fast-curate rewritten tags
 ./shimmie_tool.py mine-artists --danbooru-api
 ./shimmie_tool.py mine-characters --include-series-implications
-# Fast pass for rewritten/aliased tags, or full pass to also propagate new character->series / series->series implications
-./shimmie_tool.py curate-db --rewrites-only --dry-run
-./shimmie_tool.py curate-db --rewrites-only
-# ./shimmie_tool.py curate-db --dry-run   # full pass for additive implications
-
-# Sync Danbooru/Gelbooru artist, character & series metadata, then fast-curate rewritten tags
-./shimmie_tool.py mine-artists --danbooru-api
-./shimmie_tool.py mine-characters --include-series-implications
 ./shimmie_tool.py sync-booru --validate-tags --dry-run
 ./shimmie_tool.py sync-booru --validate-tags
+
+# Fast pass for rewritten/aliased tags, or full pass to also propagate new character->series / series->series implications
 ./shimmie_tool.py curate-db --rewrites-only --dry-run
 ./shimmie_tool.py curate-db --rewrites-only
 
@@ -181,7 +175,7 @@ shimmie2-tools/
 │   ├── tag_rating_dominant.db     # [Shareable] Tag rating weights
 │   ├── tagmap.db                  # [Shareable] Dynamic sidecar -> canonical tag mappings
 │   ├── posts_cache.db             # [Local] Booru/post metadata cache (external download + local updates)
-│   ├── danbooru_wiki_cache.db     # [Local] Cached Danbooru/booru API aliases, tag categories & hydration log (auto-created) Danbooru API alias/implication responses (auto-created)
+│   ├── danbooru_wiki_cache.db     # [Local] Cached Danbooru/booru API aliases, tag categories & hydration log (auto-created)
 │   ├── dhash_index.db             # [Private] Perceptual thumbnail dHashes & pairs (auto-created)
 │   ├── triage_db_state.db         # [Private] Cached GPU triage scores & checkpoints (auto-created)
 │   ├── timeline_index.db          # [Private] Chronological paid-media index for sync-pools (auto-created)

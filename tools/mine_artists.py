@@ -166,6 +166,8 @@ def http_get_json(
                 return None
             raw = resp.content.strip()
             return orjson.loads(raw) if raw else None
+        except requests.HTTPError:
+            raise
         except (requests.RequestException, orjson.JSONDecodeError):
             if attempt < retries - 1:
                 time.sleep(max(1.0, (2**attempt) * max(delay, 1.0)))

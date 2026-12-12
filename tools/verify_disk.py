@@ -34,7 +34,7 @@ def _walk_fanout_dir(
                 with os.scandir(cur_dir) as it:
                     for entry in it:
                         if entry.is_dir(follow_symlinks=False):
-                            stack.append((Path(entry.path), (*rel_parts, entry.name.lower())))
+                            stack.append((Path(entry.path), (*rel_parts, entry.name)))
                             continue
                         if not entry.is_file(follow_symlinks=False):
                             continue
@@ -49,7 +49,7 @@ def _walk_fanout_dir(
 
                         fpath = Path(entry.path)
                         if low in live_hashes:
-                            if rel_parts == (low[0:2], low[2:4]):
+                            if entry.name == low and rel_parts == (low[0:2], low[2:4]):
                                 seen_live.add(low)
                                 if fsize <= 0:
                                     zero_byte_live.append((fpath, low))

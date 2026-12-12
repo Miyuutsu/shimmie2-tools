@@ -37,6 +37,16 @@ NO_GROUP_PARENT = {
 }
 
 _CONTEXT_CACHE: dict[str, "TagCurationContext"] = {}
+_NON_CONTENT_PREFIXES = ("tagai:", "booru:", "triage:", "source:", "rating:")
+_TAGME_PLACEHOLDERS = {"tagme", "artist:tagme", "character:tagme", "series:tagme"}
+
+
+def is_real_content_tag(tag: str | None) -> bool:
+    """Returns True if tag counts toward a post's real content tag count."""
+    if not tag:
+        return False
+    low = tag.lower()
+    return low not in _TAGME_PLACEHOLDERS and not low.startswith(_NON_CONTENT_PREFIXES)
 
 
 def rating_from_score(total_score: int, safe_max: int, questionable_max: int) -> str:
@@ -62,16 +72,19 @@ def calculate_rating(
     sidecar_ratings: list[str] = []
 
     for tag in tag_list:
-        if not tag or tag.startswith(("tagai:", "booru:", "triage:")):
+        if not tag:
             continue
-        if tag.lower() in {"rating:e", "rating:q", "rating:s"}:
-            sidecar_ratings.append(tag.split(":", 1)[1].lower())
+        tag_lower = tag.lower()
+        if tag_lower in {"rating:e", "rating:q", "rating:s"}:
+            sidecar_ratings.append(tag_lower.split(":", 1)[1])
+            continue
+        if not is_real_content_tag(tag):
             continue
 
         real_tag_count += 1
         if is_recognized_prefix(tag):
             continue
-        weight = rating_map.get(tag.lower(), 0)
+        weight = rating_map.get(tag_lower, 0)
         if weight > 1:
             total_score += weight
         elif weight == 1 and total_score == 0:
@@ -674,13 +687,7 @@ def apply_tag_curation(
 
 def ensure_tagme_placeholders(tags: list[str]) -> list[str]:
     """Appends tagme / artist:tagme / character:tagme / series:tagme placeholders where missing."""
-    real_tag_count = sum(
-        1
-        for t in tags
-        if t
-        and t not in {"tagme", "artist:tagme", "character:tagme", "series:tagme"}
-        and not t.startswith(("tagai:", "booru:", "triage:", "source:", "rating:"))
-    )
+    real_tag_count = sum(1 for t in tags if is_real_content_tag(t))
     if real_tag_count < 15 and "tagme" not in tags:
         tags.append("tagme")
     if not any(t.startswith("artist:") for t in tags):

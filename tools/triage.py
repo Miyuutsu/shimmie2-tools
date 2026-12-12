@@ -518,17 +518,15 @@ class CachedTriageData:
     import_tags: list[str] = field(default_factory=list)
 
 
-def _parse_triage_sidecar(media_path: Path) -> CachedTriageData | None:
+def _parse_triage_sidecar(
+    media_path: Path, *, has_sibling: bool = False
+) -> CachedTriageData | None:
     """Parses cached SigLIP and EVA02 scores from an existing '# Verdict:' .txt sidecar."""
     full_txt = media_path.with_name(f"{media_path.name}.txt")
     stem_txt = media_path.with_suffix(".txt")
     if full_txt.is_file() and _is_triage_sidecar(full_txt):
         txt_path = full_txt
-    elif (
-        not _has_same_stem_media_sibling(media_path)
-        and stem_txt.is_file()
-        and _is_triage_sidecar(stem_txt)
-    ):
+    elif not has_sibling and stem_txt.is_file() and _is_triage_sidecar(stem_txt):
         txt_path = stem_txt
     else:
         return None
@@ -689,17 +687,18 @@ def _collect_candidate_files(
     fluff_dir: Path,
     comic_dir: Path,
     include_triage_sidecars: bool = False,
-) -> list[Path]:
-    """Finds valid media files missing a non-triage .txt sidecar (sorts before target stat)."""
+) -> tuple[list[Path], set[Path]]:
+    """Finds valid media files missing a non-triage .txt sidecar and returns (candidates, multi_stems)."""
     if not target_dir or not target_dir.is_dir():
-        return []
+        return [], set()
 
     raw_media = _scan_dir_media_no_deref(target_dir, allowed_exts, fluff_dir, comic_dir)
     stem_counts = Counter(f.with_suffix("") for f in raw_media)
+    multi_stems = {stem for stem, cnt in stem_counts.items() if cnt > 1}
     candidates: list[Path] = []
 
     for f in raw_media:
-        has_sibling = stem_counts[f.with_suffix("")] > 1
+        has_sibling = f.with_suffix("") in multi_stems
         full_txt = f.with_name(f"{f.name}.txt")
         stem_txt = f.with_suffix(".txt")
 
@@ -715,7 +714,7 @@ def _collect_candidate_files(
 
         candidates.append(f)
 
-    return [f for f in sort_paths_by_disk_order(candidates) if f.is_file()]
+    return [f for f in sort_paths_by_disk_order(candidates) if f.is_file()], multi_stems
 
 
 def _get_cached_tagged_hashes(
@@ -1654,22 +1653,23 @@ def _route_file_and_sidecar(
     base_dir: Path,
     fluff_dir: Path,
     comic_dir: Path,
+    *,
+    has_sibling: bool = False,
 ) -> None:
     """Moves COMIC/FLUFF files to their mirrored side-directories and writes the unified .txt sidecar."""
     src_path = verdict.file_path
     if not src_path.exists():
         return
 
-    has_src_sibling = _has_same_stem_media_sibling(src_path)
     if verdict.category == "KEEP":
-        _write_unified_sidecar(src_path, verdict, use_full_name=has_src_sibling)
+        _write_unified_sidecar(src_path, verdict, use_full_name=has_sibling)
         return
 
     dest_root = comic_dir if verdict.category == "COMIC" else fluff_dir
     rel_path = _safe_rel_path(src_path, base_dir)
     dst_path = dest_root / rel_path
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    use_full_name = has_src_sibling or _has_same_stem_media_sibling(dst_path)
+    use_full_name = has_sibling or _has_same_stem_media_sibling(dst_path)
     shutil.move(str(src_path), str(dst_path))
 
     old_full_sidecar = src_path.with_name(f"{src_path.name}.txt")
@@ -1677,7 +1677,7 @@ def _route_file_and_sidecar(
         old_full_sidecar.unlink()
 
     old_sidecar = src_path.with_suffix(".txt")
-    if old_sidecar.is_file() and _is_triage_sidecar(old_sidecar) and not has_src_sibling:
+    if old_sidecar.is_file() and _is_triage_sidecar(old_sidecar) and not has_sibling:
         old_sidecar.unlink()
 
     _write_unified_sidecar(dst_path, verdict, use_full_name=use_full_name)
@@ -1837,7 +1837,7 @@ def run_triage(args) -> None:
     thumb_fluff = _parse_thumb_fluff(getattr(args, "thumb_fluff", ""))
     min_long_side = max(0, int(getattr(args, "min_long_side", 0) or 0))
 
-    candidates = _collect_candidate_files(
+    candidates, multi_stems = _collect_candidate_files(
         base_dir,
         IMAGE_EXTS | VIDEO_EXTS,
         fluff_dir,
@@ -1847,6 +1847,9 @@ def run_triage(args) -> None:
     if not candidates:
         print("[✓] No untagged candidate media files found to triage.")
         return
+
+    def _is_multi(path: Path) -> bool:
+        return path.with_suffix("") in multi_stems
 
     print("=== Content Identification & 3-Way Triage ===")
     print(f"📁  Source Path:      {base_dir}")
@@ -1948,7 +1951,9 @@ def run_triage(args) -> None:
                     )
                     all_verdicts.append(v_s1)
                     if not args.dry_run:
-                        _route_file_and_sidecar(v_s1, base_dir, fluff_dir, comic_dir)
+                        _route_file_and_sidecar(
+                            v_s1, base_dir, fluff_dir, comic_dir, has_sibling=_is_multi(f_path)
+                        )
                     kept_stage1 += 1
                 else:
                     if existing_id is not None:
@@ -1969,7 +1974,11 @@ def run_triage(args) -> None:
                 remaining_s2: list[Path] = []
                 for f_path in stage2_candidates:
                     if os.path.abspath(f_path) in thumb_only_paths:
-                        cached = _parse_triage_sidecar(f_path) if is_fast_retriage else None
+                        cached = (
+                            _parse_triage_sidecar(f_path, has_sibling=_is_multi(f_path))
+                            if is_fast_retriage
+                            else None
+                        )
                         v_thumb = _annotate_existing_verdict(
                             TriageVerdict(
                                 f_path,
@@ -1986,7 +1995,13 @@ def run_triage(args) -> None:
                         )
                         all_verdicts.append(v_thumb)
                         if not args.dry_run:
-                            _route_file_and_sidecar(v_thumb, base_dir, fluff_dir, comic_dir)
+                            _route_file_and_sidecar(
+                                v_thumb,
+                                base_dir,
+                                fluff_dir,
+                                comic_dir,
+                                has_sibling=_is_multi(f_path),
+                            )
                         thumb_fluffed += 1
                     else:
                         remaining_s2.append(f_path)
@@ -2032,7 +2047,11 @@ def run_triage(args) -> None:
                         s2_iter, total=len(stage2_candidates), desc="Pre-filtering", leave=False
                     ):
                         is_protected = os.path.abspath(f_path) in protected_thumbs
-                        cached = _parse_triage_sidecar(f_path) if is_fast_retriage else None
+                        cached = (
+                            _parse_triage_sidecar(f_path, has_sibling=_is_multi(f_path))
+                            if is_fast_retriage
+                            else None
+                        )
                         existing_id = existing_shimmie_by_path.get(f_path)
 
                         if verdict is not None and (
@@ -2049,7 +2068,13 @@ def run_triage(args) -> None:
                             _annotate_existing_verdict(verdict, existing_id)
                             all_verdicts.append(verdict)
                             if not args.dry_run:
-                                _route_file_and_sidecar(verdict, base_dir, fluff_dir, comic_dir)
+                                _route_file_and_sidecar(
+                                    verdict,
+                                    base_dir,
+                                    fluff_dir,
+                                    comic_dir,
+                                    has_sibling=_is_multi(f_path),
+                                )
                             continue
 
                         if hit := downscale_map.get(f_path):
@@ -2070,7 +2095,13 @@ def run_triage(args) -> None:
                             )
                             all_verdicts.append(v_dup)
                             if not args.dry_run:
-                                _route_file_and_sidecar(v_dup, base_dir, fluff_dir, comic_dir)
+                                _route_file_and_sidecar(
+                                    v_dup,
+                                    base_dir,
+                                    fluff_dir,
+                                    comic_dir,
+                                    has_sibling=_is_multi(f_path),
+                                )
                             continue
 
                         # Fast retriage: re-evaluate cached SigLIP + EVA02 sidecar scores on CPU
@@ -2082,7 +2113,13 @@ def run_triage(args) -> None:
                                 _annotate_existing_verdict(fluff_v, existing_id)
                                 all_verdicts.append(fluff_v)
                                 if not args.dry_run:
-                                    _route_file_and_sidecar(fluff_v, base_dir, fluff_dir, comic_dir)
+                                    _route_file_and_sidecar(
+                                        fluff_v,
+                                        base_dir,
+                                        fluff_dir,
+                                        comic_dir,
+                                        has_sibling=_is_multi(f_path),
+                                    )
                                 cached_reused += 1
                                 continue
 
@@ -2116,7 +2153,11 @@ def run_triage(args) -> None:
                                 all_verdicts.append(cached_v)
                                 if not args.dry_run:
                                     _route_file_and_sidecar(
-                                        cached_v, base_dir, fluff_dir, comic_dir
+                                        cached_v,
+                                        base_dir,
+                                        fluff_dir,
+                                        comic_dir,
+                                        has_sibling=_is_multi(f_path),
                                     )
                                 cached_reused += 1
                                 continue
@@ -2176,7 +2217,13 @@ def run_triage(args) -> None:
                             )
                             all_verdicts.append(v_err)
                             if not args.dry_run:
-                                _route_file_and_sidecar(v_err, base_dir, fluff_dir, comic_dir)
+                                _route_file_and_sidecar(
+                                    v_err,
+                                    base_dir,
+                                    fluff_dir,
+                                    comic_dir,
+                                    has_sibling=_is_multi(f_path),
+                                )
                             continue
                         i_start = len(siglip_flat_arrays)
                         siglip_flat_arrays.extend(sig_arrays)
@@ -2202,7 +2249,11 @@ def run_triage(args) -> None:
                             all_verdicts.append(fluff_verdict)
                             if not args.dry_run:
                                 _route_file_and_sidecar(
-                                    fluff_verdict, base_dir, fluff_dir, comic_dir
+                                    fluff_verdict,
+                                    base_dir,
+                                    fluff_dir,
+                                    comic_dir,
+                                    has_sibling=_is_multi(f_path),
                                 )
                         else:
                             eva_survivors.append((f_path, pil_frames, sorted_siglip))
@@ -2270,7 +2321,13 @@ def run_triage(args) -> None:
                         _annotate_existing_verdict(verdict, existing_shimmie_by_path.get(f_path))
                         all_verdicts.append(verdict)
                         if not args.dry_run:
-                            _route_file_and_sidecar(verdict, base_dir, fluff_dir, comic_dir)
+                            _route_file_and_sidecar(
+                                verdict,
+                                base_dir,
+                                fluff_dir,
+                                comic_dir,
+                                has_sibling=_is_multi(f_path),
+                            )
 
     finally:
         if all_verdicts or args.dry_run:

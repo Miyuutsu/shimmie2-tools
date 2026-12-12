@@ -8,7 +8,9 @@ import sqlite3
 from collections import defaultdict
 from pathlib import Path
 
+import orjson
 import psycopg2
+import requests
 import tqdm
 
 from functions.common import ADB_PATH, CACHE_PATH, CDB_PATH, TAGMAP_DB_PATH, resolve_log_path
@@ -205,12 +207,19 @@ def _lookup_danbooru_tags_batch(
     with tqdm.tqdm(total=len(to_query), desc="Danbooru tag lookup", unit="tag") as pbar:
         for i in range(0, len(to_query), batch_size):
             chunk = to_query[i : i + batch_size]
-            data = _danbooru_get_json(
-                "/tags.json",
-                {"search[name_comma]": ",".join(chunk), "limit": 100},
-                auth_header=auth_header,
-                delay=delay,
-            )
+            try:
+                data = _danbooru_get_json(
+                    "/tags.json",
+                    {"search[name_comma]": ",".join(chunk), "limit": 100},
+                    auth_header=auth_header,
+                    delay=delay,
+                )
+            except (requests.RequestException, orjson.JSONDecodeError) as exc:
+                tqdm.tqdm.write(
+                    f"[WARNING] Danbooru tag batch failed ({exc}); skipping cache write for {len(chunk)} tag(s)."
+                )
+                pbar.update(len(chunk))
+                continue
             found_in_chunk: dict[str, tuple[int, int, int]] = {}
             if isinstance(data, list):
                 for item in data:
@@ -297,8 +306,14 @@ def _lookup_gelbooru_tags_batch(
                 },
                 delay=delay,
             )
+            if not isinstance(data, dict):
+                tqdm.tqdm.write(
+                    f"[WARNING] Gelbooru tag batch returned no response; skipping cache write for {len(chunk)} tag(s)."
+                )
+                pbar.update(len(chunk))
+                continue
             found_in_chunk: dict[str, tuple[int, int, int]] = {}
-            raw_list = data.get("tag") if isinstance(data, dict) else None
+            raw_list = data.get("tag")
             if isinstance(raw_list, list):
                 for item in raw_list:
                     if not isinstance(item, dict):
@@ -368,17 +383,19 @@ def _lookup_sankaku_tags(
                 headers=headers,
                 delay=max(delay, 0.8),
             )
+            if not isinstance(data, list):
+                pbar.update(1)
+                continue
             val = (CAT_NOT_FOUND, 0, 0)
-            if isinstance(data, list):
-                for item in data:
-                    if not isinstance(item, dict):
-                        continue
-                    cand_name = _clean_tag(str(item.get("name") or ""))
-                    if cand_name == t_name:
-                        cat = int(item.get("type") if item.get("type") is not None else -1)
-                        cnt = int(item.get("post_count") or 0)
-                        val = (cat, cnt, 0)
-                        break
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                cand_name = _clean_tag(str(item.get("name") or ""))
+                if cand_name == t_name:
+                    cat = int(item.get("type") if item.get("type") is not None else -1)
+                    cnt = int(item.get("post_count") or 0)
+                    val = (cat, cnt, 0)
+                    break
 
             results[t_name] = val
             cache_conn.execute(
@@ -823,19 +840,28 @@ def _fetch_danbooru_posts_batch(
     *,
     auth_header: str | None,
     delay: float,
-) -> dict[str, dict[str, object]]:
-    """Fetches Danbooru posts by MD5 in batches of 50."""
+) -> tuple[dict[str, dict[str, object]], set[str]]:
+    """Fetches Danbooru posts by MD5 in batches of 50, returning (hits, transient_failed_md5s)."""
     out: dict[str, dict[str, object]] = {}
+    failed: set[str] = set()
     batch_size = 50
     with tqdm.tqdm(total=len(md5s), desc="Danbooru post hydration", unit="post") as pbar:
         for i in range(0, len(md5s), batch_size):
             chunk = md5s[i : i + batch_size]
-            data = _danbooru_get_json(
-                "/posts.json",
-                {"tags": f"md5:{','.join(chunk)}", "limit": 100},
-                auth_header=auth_header,
-                delay=delay,
-            )
+            try:
+                data = _danbooru_get_json(
+                    "/posts.json",
+                    {"tags": f"md5:{','.join(chunk)}", "limit": 100},
+                    auth_header=auth_header,
+                    delay=delay,
+                )
+            except (requests.RequestException, orjson.JSONDecodeError) as exc:
+                tqdm.tqdm.write(
+                    f"[WARNING] Danbooru MD5 batch failed ({exc}); will retry {len(chunk)} post(s) on next run."
+                )
+                failed.update(chunk)
+                pbar.update(len(chunk))
+                continue
             if isinstance(data, list):
                 for item in data:
                     if not isinstance(item, dict):
@@ -844,7 +870,7 @@ def _fetch_danbooru_posts_batch(
                     if h:
                         out[h] = _parse_danbooru_post_item(item)
             pbar.update(len(chunk))
-    return out
+    return out, failed
 
 
 def _fetch_danbooru_post_by_id(
@@ -882,7 +908,9 @@ def _fetch_gelbooru_post(
         params["id"] = post_id
     else:
         params["tags"] = f"md5:{md5}"
-    data = _http_get_json("https://gelbooru.com/index.php", params, delay=delay)
+    data = _http_get_json(
+        "https://gelbooru.com/index.php", params, delay=delay, raise_on_error=True
+    )
     posts = data.get("post") if isinstance(data, dict) else None
     if not isinstance(posts, list) or not posts or not isinstance(posts[0], dict):
         return None
@@ -911,6 +939,7 @@ def _fetch_moebooru_post(
         f"{base}/post.json",
         {"api_version": 2, "include_tags": 1, "tags": query_tag},
         delay=delay,
+        raise_on_error=True,
     )
     if not isinstance(data, dict):
         return None
@@ -961,6 +990,7 @@ def _fetch_sankaku_post(
         {"tags": query_tag, "limit": 1},
         headers=headers,
         delay=max(delay, 0.8),
+        raise_on_error=True,
     )
     if not isinstance(data, list) or not data or not isinstance(data[0], dict):
         return None
@@ -1217,6 +1247,7 @@ def _run_stage_b_hydrate_posts(
     total_new_chars = 0
     total_upd_chars = 0
     total_series_rules = 0
+    total_transient_failed = 0
     num_chunks = (len(candidates) + chunk_size - 1) // chunk_size
 
     try:
@@ -1229,19 +1260,22 @@ def _run_stage_b_hydrate_posts(
                 )
 
             hydrated: dict[str, dict[str, object]] = {}
+            transient_failed: set[str] = set()
 
             # 1. Batch Danbooru MD5 lookup first (50 posts per call)
             if "danbooru" in sources:
-                dan_hits = _fetch_danbooru_posts_batch(
+                dan_hits, dan_failed = _fetch_danbooru_posts_batch(
                     [h for _, h, _ in chunk], auth_header=auth_header, delay=delay
                 )
                 hydrated.update(dan_hits)
+                transient_failed.update(dan_failed)
 
             # 2. Fallback per-post lookup by parsed source URL (or Gelbooru MD5)
             remaining = [row for row in chunk if row[1] not in hydrated]
             gel_flat_posts: dict[str, dict[str, object]] = {}
 
             if remaining:
+                chunk_err_logs = 0
                 with tqdm.tqdm(
                     total=len(remaining), desc="Hydrating non-Danbooru posts", unit="post"
                 ) as pbar:
@@ -1252,21 +1286,34 @@ def _run_stage_b_hydrate_posts(
 
                         if parsed:
                             b_name, pid = parsed
-                            if b_name == "danbooru" and "danbooru" in sources:
-                                hit = _fetch_danbooru_post_by_id(
-                                    pid, auth_header=auth_header, delay=delay
-                                )
-                            elif b_name == "gelbooru" and "gelbooru" in sources:
-                                queried_gelbooru = True
-                                hit = _fetch_gelbooru_post(
-                                    md5, pid, user_id=gel_user_id, api_key=gel_api_key, delay=delay
-                                )
-                            elif b_name in {"yandere", "konachan"} and b_name in sources:
-                                hit = _fetch_moebooru_post(b_name, md5, pid, delay=delay)
-                            elif b_name == "sankaku" and "sankaku" in sources:
-                                hit = _fetch_sankaku_post(
-                                    md5, pid, token=sankaku_token, delay=delay
-                                )
+                            try:
+                                if b_name == "danbooru" and "danbooru" in sources:
+                                    hit = _fetch_danbooru_post_by_id(
+                                        pid, auth_header=auth_header, delay=delay
+                                    )
+                                elif b_name == "gelbooru" and "gelbooru" in sources:
+                                    queried_gelbooru = True
+                                    hit = _fetch_gelbooru_post(
+                                        md5,
+                                        pid,
+                                        user_id=gel_user_id,
+                                        api_key=gel_api_key,
+                                        delay=delay,
+                                    )
+                                elif b_name in {"yandere", "konachan"} and b_name in sources:
+                                    hit = _fetch_moebooru_post(b_name, md5, pid, delay=delay)
+                                elif b_name == "sankaku" and "sankaku" in sources:
+                                    hit = _fetch_sankaku_post(
+                                        md5, pid, token=sankaku_token, delay=delay
+                                    )
+                            except (requests.RequestException, orjson.JSONDecodeError) as exc:
+                                transient_failed.add(md5)
+                                if chunk_err_logs < 5:
+                                    tqdm.tqdm.write(
+                                        f"[WARNING] {b_name} post lookup failed ({exc}); "
+                                        "deferring for retry."
+                                    )
+                                    chunk_err_logs += 1
 
                         if (
                             hit is None
@@ -1275,9 +1322,18 @@ def _run_stage_b_hydrate_posts(
                             and gel_user_id
                             and gel_api_key
                         ):
-                            hit = _fetch_gelbooru_post(
-                                md5, None, user_id=gel_user_id, api_key=gel_api_key, delay=delay
-                            )
+                            try:
+                                hit = _fetch_gelbooru_post(
+                                    md5, None, user_id=gel_user_id, api_key=gel_api_key, delay=delay
+                                )
+                            except (requests.RequestException, orjson.JSONDecodeError) as exc:
+                                transient_failed.add(md5)
+                                if chunk_err_logs < 5:
+                                    tqdm.tqdm.write(
+                                        f"[WARNING] gelbooru MD5 lookup failed ({exc}); "
+                                        "deferring for retry."
+                                    )
+                                    chunk_err_logs += 1
 
                         if hit is not None:
                             if "flat_tags" in hit:
@@ -1310,13 +1366,17 @@ def _run_stage_b_hydrate_posts(
                 )
 
                 for md5, post_obj in gel_flat_posts.items():
+                    flat_tags = post_obj["flat_tags"]  # type: ignore[union-attr]
+                    if any(t in unknown_gel_tags and t not in gel_cat_map for t in flat_tags):
+                        transient_failed.add(md5)
+                        continue
                     buckets: dict[str, list[str]] = {
                         "general": [],
                         "character": [],
                         "artist": [],
                         "series": [],
                     }
-                    for t in post_obj["flat_tags"]:  # type: ignore[union-attr]
+                    for t in flat_tags:
                         if t in existing_artists:
                             buckets["artist"].append(existing_artists[t])
                         elif t in existing_chars:
@@ -1350,7 +1410,8 @@ def _run_stage_b_hydrate_posts(
             for iid, md5, cur_src in chunk:
                 post_obj = hydrated.get(md5)
                 if not post_obj:
-                    hydration_log.append((md5, "none", "", "not_found"))
+                    if md5 not in transient_failed:
+                        hydration_log.append((md5, "none", "", "not_found"))
                     continue
 
                 booru_name = str(post_obj["booru"])
@@ -1498,16 +1559,22 @@ def _run_stage_b_hydrate_posts(
             total_new_chars += len(char_inserts)
             total_upd_chars += len(char_updates)
             total_series_rules += len(tagmap_entries)
+            total_transient_failed += len(transient_failed)
     except KeyboardInterrupt:
         print(
             f"\n[INFO] Interrupted by user. Saved all completed chunks "
             f"({total_hydrated:,} post(s) hydrated so far); re-run to resume cleanly."
         )
 
+    retry_note = (
+        f" | {total_transient_failed:,} transient error(s) deferred for retry"
+        if total_transient_failed
+        else ""
+    )
     print(
         f"  -> Stage B hydrated {total_hydrated:,}/{len(candidates):,} post(s) "
         f"(harvested +{total_artists:,} artist(s), +{total_new_chars:,} new/"
-        f"{total_upd_chars:,} updated char(s), +{total_series_rules:,} series rule(s))."
+        f"{total_upd_chars:,} updated char(s), +{total_series_rules:,} series rule(s)){retry_note}."
     )
     return total_hydrated
 

@@ -5,13 +5,7 @@ import sqlite3
 from pathlib import Path
 
 from functions.common import TAGMAP_DB_PATH
-from functions.db_cache import import_csv_to_tagmap_db
-
-
-def _quote_ident(identifier: str) -> str:
-    """Safely double-quotes an SQLite identifier."""
-    escaped = identifier.replace('"', '""')
-    return f'"{escaped}"'
+from functions.db_cache import import_csv_to_tagmap_db, quote_ident
 
 
 def csv_to_sqlite(args) -> None:
@@ -54,9 +48,9 @@ def csv_to_sqlite(args) -> None:
                 else:
                     yield row
 
-        safe_table = _quote_ident(args.table)
-        create_cols = ", ".join(f"{_quote_ident(h)} TEXT" for h in headers)
-        insert_cols = ", ".join(_quote_ident(h) for h in headers)
+        safe_table = quote_ident(args.table)
+        create_cols = ", ".join(f"{quote_ident(h)} TEXT" for h in headers)
+        insert_cols = ", ".join(quote_ident(h) for h in headers)
         placeholders = ", ".join(["?"] * num_cols)
 
         with sqlite3.connect(db_path) as conn:

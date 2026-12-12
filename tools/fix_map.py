@@ -19,7 +19,13 @@ from functions.db_cache import (
     recalculate_tag_counts,
     save_tagmap_entries,
 )
-from functions.tags_curation import TagCurationContext, apply_tag_curation, get_curation_context
+from functions.tags_curation import (
+    TagCurationContext,
+    apply_tag_curation,
+    get_curation_context,
+    is_real_content_tag,
+)
+from tools.importer import _resolve_user_id
 
 PUNCT_NORM_RE = re.compile(r"[_()-]")
 
@@ -93,7 +99,11 @@ def _analyze_tag_history(
 
 
 def _revert_single_tag(
-    cur, raw_spec: str, ctx: TagCurationContext, merged_map: dict[str, str]
+    cur,
+    raw_spec: str,
+    ctx: TagCurationContext,
+    merged_map: dict[str, str],
+    user_id: int,
 ) -> None:
     """Reverts a single poisoned tag in Postgres using tag_histories (or an explicit =replacement)."""
     if "=" in raw_spec:
@@ -152,7 +162,7 @@ def _revert_single_tag(
 
     poisoned_ids: list[int] = []
     restore_pairs: list[tuple[int, str]] = []
-    touched_tag_names = {bad_tag, "artist:tagme", "character:tagme", "series:tagme"}
+    touched_tag_names = {bad_tag, "tagme", "artist:tagme", "character:tagme", "series:tagme"}
     single_cache: dict[str, tuple[str, ...]] = {}
     raw_expand_cache: dict[str, tuple[str, ...]] = {}
 
@@ -247,6 +257,46 @@ def _revert_single_tag(
             (tagme_tid, f"{ns_prefix}:%"),
         )
 
+    # Restore bare tagme if real content tags dropped below 15, and record tag_histories snapshots
+    cur.execute(
+        """
+        SELECT trf.img_id, array_agg(t.tag ORDER BY t.tag) FILTER (WHERE t.tag IS NOT NULL)
+        FROM tmp_rev_fix trf
+        LEFT JOIN image_tags it ON it.image_id = trf.img_id
+        LEFT JOIN tags t ON t.id = it.tag_id
+        GROUP BY trf.img_id
+        """
+    )
+    bare_tagme_tid = local_tag_ids["tagme"]
+    add_bare_tagme: list[tuple[int, int]] = []
+    history_rows: list[tuple[int, int, str, str]] = []
+    for iid, t_arr in cur.fetchall():
+        img_id = int(iid)
+        cur_tags = list(t_arr or ())
+        real_cnt = sum(1 for t in cur_tags if is_real_content_tag(t))
+        if real_cnt < 15 and "tagme" not in cur_tags:
+            add_bare_tagme.append((img_id, bare_tagme_tid))
+            cur_tags.append("tagme")
+            cur_tags.sort()
+        history_rows.append((img_id, user_id, "127.0.0.1", " ".join(cur_tags)))
+
+    if add_bare_tagme:
+        psycopg2.extras.execute_values(
+            cur,
+            "INSERT INTO image_tags (image_id, tag_id) VALUES %s ON CONFLICT DO NOTHING",
+            add_bare_tagme,
+            page_size=10000,
+        )
+
+    cur.execute("SELECT to_regclass('public.tag_histories')")
+    if history_rows and (reg := cur.fetchone()) and reg[0] is not None:
+        psycopg2.extras.execute_values(
+            cur,
+            "INSERT INTO tag_histories (image_id, user_id, user_ip, tags) VALUES %s",
+            history_rows,
+            page_size=5000,
+        )
+
     recalculate_tag_counts(cur, local_tag_ids.values(), prune_orphans=False)
     cur.execute("DELETE FROM tags WHERE id = %s AND count <= 0", (bad_id,))
     cur.execute("DROP TABLE tmp_rev_fix")
@@ -258,12 +308,15 @@ def _revert_poisoned_tags(
     raw_revert_args: list[str],
     ctx: TagCurationContext,
     merged_map: dict[str, str],
+    username: str | None = None,
 ) -> None:
     """Reverts one or more poisoned tags in PostgreSQL."""
     specs = [sub.strip() for item in raw_revert_args for sub in item.split(",") if sub.strip()]
+    effective_user = username or str(db_config.get("user") or "")
     with psycopg2.connect(**db_config) as conn, conn.cursor() as cur:
+        user_id = _resolve_user_id(cur, effective_user)
         for spec in specs:
-            _revert_single_tag(cur, spec, ctx, merged_map)
+            _revert_single_tag(cur, spec, ctx, merged_map, user_id)
         conn.commit()
 
 
@@ -351,7 +404,6 @@ def _flatten_target_tokens(start_key: str, mapping: dict[str, str], max_depth: i
     tokens = mapping[start_key].split()
     for _ in range(max_depth):
         next_tokens: list[str] = []
-        changed = False
         for tok in tokens:
             if tok == start_key:
                 if tok not in next_tokens:
@@ -367,13 +419,11 @@ def _flatten_target_tokens(start_key: str, mapping: dict[str, str], max_depth: i
                 for part in nxt_parts:
                     if part not in next_tokens:
                         next_tokens.append(part)
-                if nxt_parts != [tok]:
-                    changed = True
             elif tok not in next_tokens:
                 next_tokens.append(tok)
-        tokens = next_tokens
-        if not changed:
+        if next_tokens == tokens:
             break
+        tokens = next_tokens
     return " ".join(tokens)
 
 
@@ -613,4 +663,6 @@ def fix_curation_map(args) -> None:
             print("[ERROR] --spath is required with --revert.")
         else:
             merged_map = load_tagmap(out_path)
-            _revert_poisoned_tags(db_config, revert_list, ctx, merged_map)
+            _revert_poisoned_tags(
+                db_config, revert_list, ctx, merged_map, username=getattr(args, "user", None)
+            )

@@ -91,7 +91,8 @@ def _add_xattr_args(parser: argparse.ArgumentParser) -> None:
     """Adds rmlint-style --xattr / --xattr-read filesystem hash caching flags."""
     parser.add_argument(
         "--xattr",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="Read and write cached MD5/SHA-256 hashes in filesystem xattrs (user.shimmie.*)",
     )
     parser.add_argument(
@@ -239,12 +240,14 @@ def _add_csv_parser(subparsers):
     parser.add_argument("--smax", type=int, default=50, help="Max safe rating (Default: 50)")
     parser.add_argument(
         "--skip-existing",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="Skip existing Shimmie MD5s instead of merging tags",
     )
     parser.add_argument(
         "--direct-import",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="Import directly into Shimmie2 Postgres & data/ without CSVs",
     )
     parser.add_argument(
@@ -259,8 +262,18 @@ def _add_csv_parser(subparsers):
         default=max(1, (os.cpu_count() or 1) // 2),
         help="Thread count",
     )
-    parser.add_argument("--thumbnail", action="store_true", help="Generate thumbnails")
-    parser.add_argument("--update-cache", action="store_true", help="Update posts_cache.db")
+    parser.add_argument(
+        "--thumbnail",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Generate thumbnails",
+    )
+    parser.add_argument(
+        "--update-cache",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Update posts_cache.db",
+    )
     parser.add_argument(
         "--use-map",
         dest="use_map_csv",
@@ -296,7 +309,8 @@ def _add_import_csv_parser(subparsers) -> None:
     )
     parser.add_argument(
         "--skip-existing",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="Skip existing MD5s completely instead of merging tags",
     )
     parser.add_argument(
@@ -379,6 +393,11 @@ def _add_fix_map_parser(subparsers) -> None:
     parser.add_argument(
         "--spath",
         help="Optional path to Shimmie2 root to cross-check live DB tags and revert poisoned tags",
+    )
+    parser.add_argument(
+        "--user",
+        default=None,
+        help="Shimmie2 username for --revert tag_histories entries (Defaults to config user)",
     )
     parser.add_argument(
         "--strip-drops",
@@ -615,7 +634,8 @@ def _add_sync_pools_parser(subparsers) -> None:
     )
     parser.add_argument(
         "--prune-empty",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="Delete 0-post pools and report existing pools whose artist prefix no longer matches an active artist:* tag",
     )
     parser.add_argument(
@@ -763,22 +783,23 @@ def _add_triage_parser(subparsers) -> None:
         action="store_true",
         help="Write triage_dry_run.log without moving files or writing sidecars",
     )
-    parser.add_argument(
+    reset_group = parser.add_mutually_exclusive_group()
+    reset_group.add_argument(
         "--reset",
         action="store_true",
         help="Restore files from -fluff/-comic while retaining triage (# Verdict:) sidecars, then exit",
     )
-    parser.add_argument(
+    reset_group.add_argument(
         "--retriage",
         action="store_true",
         help="Restore files and re-run triage rules using cached sidecar scores (GPU only for uncached files)",
     )
-    parser.add_argument(
+    reset_group.add_argument(
         "--full-reset",
         action="store_true",
         help="Restore files from -fluff/-comic and delete all triage (# Verdict:) sidecars, then exit",
     )
-    parser.add_argument(
+    reset_group.add_argument(
         "--full-retriage",
         action="store_true",
         help="Restore files, delete all triage (# Verdict:) sidecars, and re-run full GPU inference",
@@ -795,7 +816,8 @@ def _add_triage_parser(subparsers) -> None:
     )
     parser.add_argument(
         "--dedup-downscales",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="Route verified downscaled duplicates (same artist, matching ratio & dHash, >=1.25x larger copy exists) to -fluff",
     )
     parser.add_argument(
@@ -831,7 +853,8 @@ def _add_triage_db_parser(subparsers) -> None:
     )
     parser.add_argument(
         "--granular-tags",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="Also attach stage-specific tags (e.g., triage:fluff_siglip, triage:fluff_crop)",
     )
     parser.add_argument(
@@ -992,7 +1015,8 @@ def _add_dedup_db_parser(subparsers) -> None:
     )
     parser.add_argument(
         "--include-same-res",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="Also match exact same-resolution re-encodes (keeps PNG > lossless WebP > larger filesize)",
     )
     parser.add_argument(
@@ -1028,12 +1052,13 @@ def _add_dedup_db_parser(subparsers) -> None:
         action="store_true",
         help="Include video/GIF thumbnails when indexing dHashes (skipped by default)",
     )
-    parser.add_argument(
+    index_group = parser.add_mutually_exclusive_group()
+    index_group.add_argument(
         "--index-only",
         action="store_true",
         help="Only populate database/dhash_index.db and exit without matching",
     )
-    parser.add_argument(
+    index_group.add_argument(
         "--skip-index",
         action="store_true",
         help="Skip Pass 1 hashing and run Pass 2 matching directly on existing dhash_index.db",
@@ -1460,22 +1485,29 @@ def _parse_simple_toml(text: str) -> dict[str, dict[str, object]]:
     return data
 
 
-def _resolve_config_path(argv: list[str]) -> Path | None:
-    """Locates shimmie_tools.toml via --config, SHIMMIE_CONFIG, or repo root."""
+def _resolve_config_path(argv: list[str]) -> tuple[Path | None, bool]:
+    """Locates shimmie_tools.toml via --config, SHIMMIE_CONFIG, or repo root; returns (path, is_explicit)."""
     for idx, tok in enumerate(argv):
         if tok == "--config" and idx + 1 < len(argv):
-            return Path(argv[idx + 1]).expanduser()
+            return Path(argv[idx + 1]).expanduser(), True
         if tok.startswith("--config="):
-            return Path(tok.split("=", 1)[1]).expanduser()
+            return Path(tok.split("=", 1)[1]).expanduser(), True
     if env_cfg := os.environ.get("SHIMMIE_CONFIG", "").strip():
-        return Path(env_cfg).expanduser()
+        return Path(env_cfg).expanduser(), True
     default_cfg = Path(__file__).resolve().parent / "shimmie_tools.toml"
-    return default_cfg if default_cfg.is_file() else None
+    return (default_cfg if default_cfg.is_file() else None), False
 
 
-def _load_toml_config(cfg_path: Path | None) -> dict[str, dict[str, object]]:
+def _load_toml_config(
+    cfg_path: Path | None, *, explicit: bool = False
+) -> dict[str, dict[str, object]]:
     """Loads shimmie_tools.toml using stdlib tomllib (3.11+) or the 3.10 fallback parser."""
-    if cfg_path is None or not cfg_path.is_file():
+    if cfg_path is None:
+        return {}
+    if not cfg_path.is_file():
+        if explicit:
+            print(f"[ERROR] Specified config file not found: {cfg_path}", file=sys.stderr)
+            sys.exit(2)
         return {}
     raw_text = cfg_path.read_text(encoding="utf-8")
     try:
@@ -1925,7 +1957,8 @@ def setup_parser():
     _add_update_tags_parser(subparsers)
     _add_update_ratings_parser(subparsers)
 
-    config_data = _load_toml_config(_resolve_config_path(sys.argv[1:]))
+    cfg_path, cfg_explicit = _resolve_config_path(sys.argv[1:])
+    config_data = _load_toml_config(cfg_path, explicit=cfg_explicit)
     _apply_toml_defaults(subparsers, config_data)
     if cfg_log_dir := config_data.get("defaults", {}).get("log_dir"):
         parser.set_defaults(log_dir=str(cfg_log_dir))
@@ -1953,7 +1986,7 @@ def _dispatch(args, parser_csv) -> None:
         from functions.common import set_xattr_mode
 
         is_dry_run = bool(getattr(args, "dry_run", False))
-        set_xattr_mode(read=True, write=(xattr_rw and not is_dry_run))
+        set_xattr_mode(read=True, write=(xattr_rw and not xattr_ro and not is_dry_run))
 
     if args.command == "make-csv":
         from tools import csv_builder
@@ -2096,7 +2129,8 @@ def _ensure_venv() -> None:
 
     if not venv_python.is_file():
         print(
-            "[INFO] Virtual environment not found. Creating venv and installing requirements via uv..."
+            "[INFO] Virtual environment not found. Creating venv and installing requirements via uv...",
+            file=sys.stderr,
         )
         subprocess.run(
             [
@@ -2115,7 +2149,6 @@ def _ensure_venv() -> None:
 
 def main() -> None:
     """Main CLI router."""
-    _ensure_venv()
     parser, parser_csv, subparsers = setup_parser()
 
     if "--help-all" in sys.argv:
@@ -2139,6 +2172,7 @@ def main() -> None:
         parser.print_help()
         sys.exit(1)
 
+    _ensure_venv()
     _dispatch(args, parser_csv)
 
 

@@ -262,7 +262,7 @@ def save_posts_batch_to_cache(
     md5_list = list(by_md5.keys())
     rows_to_upsert: list[tuple[str, str | None, str, str, str, str, str, str]] = []
 
-    with get_cache_conn(cache_path) as conn:
+    with get_cache_conn(cache_path) as conn, _cache_write_lock:
         cur = conn.cursor()
         existing_map: dict[str, tuple[str, str, str, str, str, str]] = {}
         for idx in range(0, len(md5_list), 999):
@@ -281,16 +281,15 @@ def save_posts_batch_to_cache(
                 rows_to_upsert.append((md5, px_hash, *new_data))
 
         if rows_to_upsert:
-            with _cache_write_lock:
-                cur.executemany(
-                    """
-                    INSERT OR REPLACE INTO posts
-                    (md5, pixel_hash, rating, source, general, character, artist, series)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    rows_to_upsert,
-                )
-                conn.commit()
+            cur.executemany(
+                """
+                INSERT OR REPLACE INTO posts
+                (md5, pixel_hash, rating, source, general, character, artist, series)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows_to_upsert,
+            )
+            conn.commit()
 
 
 def get_existing_shimmie_hashes(md5_iterable: Iterable[str], db_config: dict | None) -> set[str]:

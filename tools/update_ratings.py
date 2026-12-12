@@ -8,7 +8,7 @@ import tqdm
 
 from functions.db_cache import get_shimmie_db_credentials, load_rating_weights
 from functions.source_resolver import is_recognized_prefix
-from functions.tags_curation import rating_from_score
+from functions.tags_curation import is_real_content_tag, rating_from_score
 
 
 def _calculate_new_rating(
@@ -18,18 +18,20 @@ def _calculate_new_rating(
     smax: int,
     qmax: int,
 ) -> str:
-    """Calculates a single image's new rating from its non-AI, non-booru tags."""
+    """Calculates a single image's new rating from its real content tags."""
     total_score = 0
     real_tag_count = 0
     has_tagme = False
 
     for tag in tags:
-        if not tag or tag.startswith(("booru:", "tagai:", "triage:")):
+        if not tag:
             continue
 
         tag_lower = tag.lower()
         if tag_lower == "tagme":
             has_tagme = True
+        if not is_real_content_tag(tag):
+            continue
 
         real_tag_count += 1
         if is_recognized_prefix(tag):

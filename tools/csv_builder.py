@@ -40,6 +40,7 @@ from functions.db_cache import (
 from functions.media import get_image_resolution, get_video_resolution, process_webp
 from functions.source_resolver import resolve_best_source
 from functions.tags_curation import (
+    TagCurationContext,
     apply_tag_curation,
     calculate_rating,
     ensure_tagme_placeholders,
@@ -125,12 +126,15 @@ def collect_files(
             final_files.append(group[0])
             continue
 
+        exact_sidecars = [f for f in group if f.with_name(f"{f.name}.txt").is_file()]
         with_sidecars = [
             f
             for f in group
             if f.with_suffix(".txt").is_file() or f.with_name(f"{f.name}.txt").is_file()
         ]
-        if len(with_sidecars) == 1:
+        if exact_sidecars and len(exact_sidecars) == len(with_sidecars):
+            final_files.extend(exact_sidecars)
+        elif len(with_sidecars) == 1:
             final_files.append(with_sidecars[0])
         else:
             print(
@@ -185,6 +189,7 @@ def compile_metadata(
     args,
     dynamic_mappings: dict[str, str],
     single_tag_cache: dict[str, tuple[str, ...]] | None = None,
+    context: TagCurationContext | None = None,
 ) -> tuple[str, str, list[str], str | None]:
     """Curates tags, resolves the highest-priority source URL, and calculates the post rating."""
     tags: list[str] = []
@@ -197,7 +202,7 @@ def compile_metadata(
 
     tags = clean_resolution_tags(tags, image)
 
-    ctx = get_curation_context(mappings)
+    ctx = context if context is not None else get_curation_context(mappings)
     apply_tag_curation(tags, dynamic_mappings, context=ctx, single_tag_cache=single_tag_cache)
 
     rescued_sources = [
@@ -269,6 +274,7 @@ def process_image_result(
     blacklist_cfg: BlacklistConfig | None,
     cache_updates: list[tuple[ResolutionData, str, list[str], str | None]] | None = None,
     single_tag_cache: dict[str, tuple[str, ...]] | None = None,
+    context: TagCurationContext | None = None,
 ) -> tuple[list[str] | None, ImportItem | None, str | None, tuple[str, str] | None]:
     """Processes a single resolved media file into a CSV row, ImportItem, thumbnail key, or skip log entry."""
     if res_data.exists == "error":
@@ -291,6 +297,7 @@ def process_image_result(
         args,
         dynamic_mappings,
         single_tag_cache=single_tag_cache,
+        context=context,
     )
 
     if matched_rules := _matches_blacklist(tag_list, blacklist_cfg):
@@ -484,6 +491,7 @@ def run(args) -> None:
     existing_thumbs: set[str] = set()
     all_skips: list[tuple[str, str]] = []
 
+    curation_ctx = get_curation_context(mappings)
     single_tag_cache: dict[str, tuple[str, ...]] = {}
     with ThreadPoolExecutor(max_workers=args.threads) as executor:
         for batch in tqdm.tqdm(batches, desc="Media batches", position=1, leave=False):
@@ -501,6 +509,7 @@ def run(args) -> None:
                     blacklist_cfg,
                     cache_updates=cache_updates,
                     single_tag_cache=single_tag_cache,
+                    context=curation_ctx,
                 )
                 if skip_info:
                     all_skips.append(skip_info)

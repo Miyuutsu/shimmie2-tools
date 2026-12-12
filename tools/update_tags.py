@@ -386,7 +386,12 @@ def _detect_mistag_reasons(
         db_stem = db_char.split("_(", 1)[0]
         best_eva_char, best_eva_conf = max(eva_chars.items(), key=lambda kv: kv[1])
         eva_stem = best_eva_char.split("_(", 1)[0]
-        mapped_eva = dynamic_mappings.get(best_eva_char, best_eva_char).replace("character:", "")
+        raw_mapped = (
+            dynamic_mappings.get(f"character:{best_eva_char}")
+            or dynamic_mappings.get(best_eva_char)
+            or best_eva_char
+        )
+        mapped_eva = raw_mapped.removeprefix("character:")
         if (
             best_eva_conf >= 0.88
             and best_eva_char != db_char

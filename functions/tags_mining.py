@@ -12,7 +12,7 @@ from pathlib import Path
 import psycopg2
 import tqdm
 
-from functions.common import extract_or_compute_md5, sort_paths_by_disk_order
+from functions.common import compute_md5, sort_paths_by_disk_order
 from functions.db_cache import Mappings, get_bulk_canonical_tags, save_tagmap_entries
 from functions.tags_curation import get_sidecar_tags, load_tag_groups_metadata
 
@@ -151,9 +151,9 @@ def _extract_hashes(
     md5_set: set[str] = set()
     with ThreadPoolExecutor(max_workers=max(1, threads)) as pool:
         hashes = tqdm.tqdm(
-            pool.map(extract_or_compute_md5, ordered),
+            pool.map(compute_md5, ordered),
             total=len(ordered),
-            desc="1/2: Extracting Hashes",
+            desc="1/2: Computing Hashes",
             unit="img",
         )
         for img_path, md5 in zip(ordered, hashes, strict=True):

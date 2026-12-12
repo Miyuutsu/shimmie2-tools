@@ -28,6 +28,7 @@ from functions.tags_curation import (
     apply_tag_curation,
     ensure_tagme_placeholders,
     get_curation_context,
+    is_real_content_tag,
 )
 from tools.importer import _resolve_user_id
 
@@ -156,12 +157,7 @@ def _build_fast_index(
         for tid in (tagme_tid, artist_tagme_tid, char_tagme_tid, series_tagme_tid)
         if tid is not None
     )
-    non_real_tids = frozenset(
-        tid
-        for t, tid in tag_id_map.items()
-        if tid in placeholder_tids
-        or t.startswith(("tagai:", "booru:", "triage:", "source:", "rating:"))
-    )
+    non_real_tids = frozenset(tid for t, tid in tag_id_map.items() if not is_real_content_tag(t))
 
     real_artist_tids: set[int] = set()
     real_char_tids: set[int] = set()
@@ -180,7 +176,7 @@ def _build_fast_index(
         elif t.startswith("series:"):
             real_series_tids.add(tid)
 
-        if not t.startswith(("booru:", "source:", "rating:")):
+        if not t.startswith(("booru:", "triage:", "source:", "rating:")):
             real_by_base[t].add(tid)
             if is_recognized_prefix(t):
                 base_val = t.split(":", 1)[1]

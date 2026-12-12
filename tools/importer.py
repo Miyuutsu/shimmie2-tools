@@ -256,7 +256,7 @@ def _stage_new_file_and_thumb(
         _atomic_copy(item.file_path, dst_img)
 
     if not dst_thumb.is_file() or dst_thumb.stat().st_size == 0:
-        if item.thumb_path and item.thumb_path.is_file():
+        if item.thumb_path and item.thumb_path.is_file() and item.thumb_path.stat().st_size > 0:
             _atomic_copy(item.thumb_path, dst_thumb)
         else:
             process_webp((item.file_path, dst_thumb))

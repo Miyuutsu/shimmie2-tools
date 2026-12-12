@@ -5,9 +5,9 @@ from types import SimpleNamespace
 
 from functions.common import ADB_PATH, TAGMAP_DB_PATH
 from functions.db_cache import (
+    init_tagmap_db,
     load_existing_artists_db,
     load_mappings,
-    load_tagmap,
     quote_ident,
     save_tagmap_entries,
 )
@@ -78,14 +78,22 @@ def _upsert_artist_alias(old_slug: str, new_slug: str, *, dry_run: bool) -> bool
 
 def _upsert_tagmap_rule(old_tag: str, new_tag: str, *, dry_run: bool) -> bool:
     """Upserts (old_tag -> new_tag) into tagmap.db with cycle checking and chain flattening."""
-    existing = load_tagmap(TAGMAP_DB_PATH, min_confidence=0.0)
+    init_tagmap_db(TAGMAP_DB_PATH)
+    existing_rows: dict[str, tuple[str, float, int]] = {}
+    with sqlite3.connect(TAGMAP_DB_PATH) as conn:
+        for s_tag, c_tag, conf, sample in conn.execute(
+            "SELECT sidecar_tag, canonical_tag, confidence, sample_size FROM tagmap"
+        ):
+            if s_tag and c_tag:
+                existing_rows[s_tag.strip()] = (c_tag.strip(), float(conf), int(sample))
+
+    existing = {k: v[0] for k, v in existing_rows.items()}
     final_target = new_tag
 
     if new_tag != "_DROP_":
         tokens = new_tag.split()
         for _ in range(10):
             next_tokens: list[str] = []
-            changed = False
             for tok in tokens:
                 if tok == old_tag:
                     if len(tokens) == 1:
@@ -108,13 +116,11 @@ def _upsert_tagmap_rule(old_tag: str, new_tag: str, *, dry_run: bool) -> bool:
                     for part in nxt_parts:
                         if part not in next_tokens:
                             next_tokens.append(part)
-                    if nxt_parts != [tok]:
-                        changed = True
                 elif tok not in next_tokens:
                     next_tokens.append(tok)
-            tokens = next_tokens
-            if not changed:
+            if next_tokens == tokens:
                 break
+            tokens = next_tokens
         final_target = " ".join(tokens)
         if final_target == old_tag:
             print(
@@ -123,25 +129,27 @@ def _upsert_tagmap_rule(old_tag: str, new_tag: str, *, dry_run: bool) -> bool:
             return False
 
     chained_updates: list[tuple[str, str, float, int]] = []
-    if final_target != "_DROP_":
-        final_parts = final_target.split()
-        for k, v in existing.items():
-            if k == old_tag or v == "_DROP_":
-                continue
-            v_parts = v.split()
-            if old_tag not in v_parts:
-                continue
-            new_v_parts: list[str] = []
-            for p in v_parts:
-                if p == old_tag:
-                    for fp in final_parts:
-                        if fp not in new_v_parts:
-                            new_v_parts.append(fp)
-                elif p not in new_v_parts:
-                    new_v_parts.append(p)
-            new_v = " ".join(new_v_parts)
-            if new_v != v and new_v != k:
-                chained_updates.append((k, new_v, 1.0, 0))
+    chained_deletes: list[str] = []
+    final_parts = [] if final_target == "_DROP_" else final_target.split()
+    for k, (v, orig_conf, orig_sample) in existing_rows.items():
+        if k == old_tag or v == "_DROP_":
+            continue
+        v_parts = v.split()
+        if old_tag not in v_parts:
+            continue
+        new_v_parts: list[str] = []
+        for p in v_parts:
+            if p == old_tag:
+                for fp in final_parts:
+                    if fp not in new_v_parts:
+                        new_v_parts.append(fp)
+            elif p not in new_v_parts:
+                new_v_parts.append(p)
+        new_v = " ".join(new_v_parts) if new_v_parts else "_DROP_"
+        if new_v == k:
+            chained_deletes.append(k)
+        elif new_v != v:
+            chained_updates.append((k, new_v, orig_conf, orig_sample))
 
     prev_val = existing.get(old_tag)
     action = "update" if prev_val is not None else "insert"
@@ -149,11 +157,19 @@ def _upsert_tagmap_rule(old_tag: str, new_tag: str, *, dry_run: bool) -> bool:
         f"[INFO] tagmap.db ({action}): '{old_tag}' -> '{final_target}'"
         + (f" (was '{prev_val}')" if prev_val and prev_val != final_target else "")
         + (f" + flattening {len(chained_updates):,} chained rule(s)" if chained_updates else "")
+        + (f" + deleting {len(chained_deletes):,} now-redundant rule(s)" if chained_deletes else "")
     )
     if dry_run:
         return True
 
     save_tagmap_entries([(old_tag, final_target, 1.0, 0), *chained_updates], TAGMAP_DB_PATH)
+    if chained_deletes:
+        with sqlite3.connect(TAGMAP_DB_PATH) as conn:
+            conn.executemany(
+                "DELETE FROM tagmap WHERE sidecar_tag = ?",
+                [(k,) for k in chained_deletes],
+            )
+            conn.commit()
     print(f"[✓] Saved tag rule into {TAGMAP_DB_PATH}.")
     return True
 

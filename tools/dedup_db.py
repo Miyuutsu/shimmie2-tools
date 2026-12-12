@@ -477,10 +477,10 @@ def _find_downscales(
 def _collapse_transitive_chains(
     dhash_conn: sqlite3.Connection,
     pairs: dict[int, tuple[int, int, int, int, int, int, str]],
-) -> dict[int, tuple[int, int, int, int, int, int, str]]:
-    """Collapses verified small -> mid -> master chains and recomputes true Hamming distance."""
+) -> tuple[dict[int, tuple[int, int, int, int, int, int, str]], set[int]]:
+    """Collapses verified small -> mid -> master chains, returning (resolved_pairs, chained_small_ids)."""
     if not pairs:
-        return {}
+        return {}, set()
 
     hop_ids: set[int] = set()
     for small_id, (master_id, *_) in pairs.items():
@@ -507,6 +507,7 @@ def _collapse_transitive_chains(
                     dhash_lookup[int(iid)] = int(dhex, 16)
 
     resolved: dict[int, tuple[int, int, int, int, int, int, str]] = {}
+    chained_ids: set[int] = set()
     for small_id, (master_id, sw, sh, mw, mh, dist, artist) in pairs.items():
         seen = {small_id}
         curr_m, curr_mw, curr_mh = master_id, mw, mh
@@ -515,10 +516,12 @@ def _collapse_transitive_chains(
             nxt_m, _, _, nxt_mw, nxt_mh, _, _ = pairs[curr_m]
             curr_m, curr_mw, curr_mh = nxt_m, nxt_mw, nxt_mh
         final_dist = dist
-        if curr_m != master_id and small_id in dhash_lookup and curr_m in dhash_lookup:
-            final_dist = (dhash_lookup[small_id] ^ dhash_lookup[curr_m]).bit_count()
+        if curr_m != master_id:
+            chained_ids.add(small_id)
+            if small_id in dhash_lookup and curr_m in dhash_lookup:
+                final_dist = (dhash_lookup[small_id] ^ dhash_lookup[curr_m]).bit_count()
         resolved[small_id] = (curr_m, sw, sh, curr_mw, curr_mh, final_dist, artist)
-    return resolved
+    return resolved, chained_ids
 
 
 CENSORED_TAGS = (
@@ -1074,7 +1077,7 @@ def run_dedup_db(args) -> None:
                 max_block_diff=max_block_diff,
             )
 
-        pairs = _collapse_transitive_chains(dhash_conn, pairs)
+        pairs, chained_ids = _collapse_transitive_chains(dhash_conn, pairs)
         mode_lbl = "DRY RUN" if dry_run else "LIVE APPLY"
 
         same_res_meta: dict[int, tuple[str, int]] = {}
@@ -1114,7 +1117,8 @@ def run_dedup_db(args) -> None:
                 rgb_part = ""
                 if small_id in rgb_metrics:
                     mae, blk = rgb_metrics[small_id]
-                    rgb_part = f" | mae={mae:.2f} | block={blk:.2f}"
+                    chain_note = " (chained)" if small_id in chained_ids else ""
+                    rgb_part = f" | mae={mae:.2f} | block={blk:.2f}{chain_note}"
                 if sw == mw and sh == mh:
                     s_ext, s_sz = same_res_meta.get(small_id, ("?", 0))
                     m_ext, m_sz = same_res_meta.get(master_id, ("?", 0))
