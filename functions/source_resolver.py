@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Iterable
+from urllib.parse import urlparse
 
 STRIP_GENERAL_PREFIXES = {
     "female",
@@ -388,18 +389,37 @@ def get_source_score(url: str | None) -> tuple[int, int]:
     if not url:
         return (999, 1)
 
-    url_lower = url.lower()
+    url_lower = url.strip().lower()
+    if not url_lower:
+        return (999, 1)
+
+    host = ""
+    path = ""
+    query = ""
+    try:
+        parsed = urlparse(url_lower if "://" in url_lower else f"https://{url_lower}")
+        host = (parsed.hostname or "").rstrip(".")
+        path = parsed.path or ""
+        query = parsed.query or ""
+    except ValueError:
+        pass
+
     is_profile = (
         "/users/" in url_lower
         or "member.php?id=" in url_lower
         or "/i/user/" in url_lower
-        or ("tumblr.com" in url_lower and bool(TUMBLR_PROFILE_RE.fullmatch(url_lower)))
+        or (
+            (host == "tumblr.com" or host.endswith(".tumblr.com"))
+            and path in {"", "/"}
+            and not query
+        )
     )
     profile_penalty = 1 if is_profile else 0
 
-    for domain, score in SOURCE_PRIORITY.items():
-        if domain in url_lower:
-            return (score, profile_penalty)
+    if host:
+        for domain, score in SOURCE_PRIORITY.items():
+            if host == domain or host.endswith(f".{domain}"):
+                return (score, profile_penalty)
     return (100, profile_penalty)
 
 
