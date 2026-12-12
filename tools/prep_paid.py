@@ -25,6 +25,7 @@ from functions.common import (
     TIMELINE_DB_PATH,
     VIDEO_EXTS,
     compute_hashes,
+    sanitize_path_component,
 )
 from functions.db_cache import load_mappings
 
@@ -1958,7 +1959,10 @@ def run_prep_paid(args) -> None:
                                 f"{plat_label}_{pid_pad}_p{page_idx:04d}_{md5[:8]}"
                                 f"{file_path.suffix.lower()}"
                             )
-                            staged_path = out_dir / artist_slug / staged_name
+                            safe_artist_dir = sanitize_path_component(
+                                artist_slug, fallback="unknown_artist"
+                            )
+                            staged_path = out_dir / safe_artist_dir / staged_name
 
                             extra_tags = list(base_pretags)
                             if is_thumb and thumb_tag:

@@ -44,6 +44,31 @@ def _sqlite_id_set(db_path: Path, query: str) -> set[int] | None:
         return None
 
 
+def _format_booru_cache_summary(db_path: Path) -> str:
+    """Formats a compact multi-table row summary for danbooru_wiki_cache.db."""
+    table_labels = (
+        ("tag_aliases", "art_alias"),
+        ("char_series_aliases", "cs_alias"),
+        ("char_series_implications", "cs_impl"),
+        ("booru_tag_categories", "tag_cats"),
+        ("booru_post_hydrations", "hydrated"),
+    )
+    parts: list[str] = []
+    try:
+        with sqlite3.connect(db_path) as conn:
+            existing = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            }
+            for tbl, lbl in table_labels:
+                if tbl in existing:
+                    cnt = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+                    parts.append(f"{lbl}={cnt:,}")
+    except sqlite3.Error:
+        return "n/a"
+    return ", ".join(parts) if parts else "empty"
+
+
 def _print_sqlite_summary() -> None:
     print("\n=== Local SQLite Databases (database/) ===")
     specs = (
@@ -65,8 +90,11 @@ def _print_sqlite_summary() -> None:
             continue
         size_b = db_path.stat().st_size
         total_bytes += size_b
-        rows = _sqlite_row_count(db_path, table)
-        row_str = f"{rows:>10,} rows ({table})" if rows is not None else "n/a"
+        if db_path == DANBOORU_CACHE_DB_PATH:
+            row_str = _format_booru_cache_summary(db_path)
+        else:
+            rows = _sqlite_row_count(db_path, table)
+            row_str = f"{rows:>10,} rows ({table})" if rows is not None else "n/a"
         print(f"  - {db_path.name:<26} {size_b / 1_048_576:>8.2f} MB | {row_str}")
 
     if DB_DIR.is_dir():

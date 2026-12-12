@@ -159,7 +159,7 @@ def _repair_pixiv_sources(
                 last_id = int(rows[-1][0])
                 pbar.update(len(rows))
 
-                suspects: list[tuple[int, str, str, str, str, bool, bool, str | None]] = []
+                suspects: list[tuple[int, str, str, str, bool, bool, str | None]] = []
                 for img_id, raw_hash, filename, src in rows:
                     if EXPLICIT_PIXIV_NAME_RE.search(filename):
                         continue
@@ -612,7 +612,7 @@ def _repair_counts(pg_conn, dry_run: bool, log_f) -> tuple[int, int, int]:
 
 def _repair_staging_state(dry_run: bool, log_f) -> int:
     """Recomputes under-counted completed_units.files_count from staged_files (never shrinks pruned rows)."""
-    print("\n=== Step 4: Repairing staging_state.db Cumulative Counts ===")
+    print("\n=== Step 6: Repairing staging_state.db Cumulative Counts ===")
     if not STAGING_STATE_DB_PATH.is_file():
         print(f"  -> Skipped ({STAGING_STATE_DB_PATH} not found).")
         return 0
@@ -647,7 +647,7 @@ def _repair_staging_state(dry_run: bool, log_f) -> int:
 
 def _repair_posts_cache(dry_run: bool, no_vacuum: bool, log_f) -> int:
     """Removes empty stub rows from database/posts_cache.db."""
-    print("\n=== Step 5: Cleaning Empty Stubs in posts_cache.db ===")
+    print("\n=== Step 7: Cleaning Empty Stubs in posts_cache.db ===")
     if not CACHE_PATH.is_file():
         print(f"  -> Skipped ({CACHE_PATH} not found).")
         return 0

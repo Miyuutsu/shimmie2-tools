@@ -345,7 +345,7 @@ def _add_curate_db_parser(subparsers) -> None:
     parser.add_argument(
         "--rewrites-only",
         action="store_true",
-        help="Fast mode: only scan posts carrying tags that rewrite or drop (ideal after mine-artists/tagmap edits)",
+        help="Fast mode: only scan posts carrying tags that rewrite or drop (skips additive character->series / series->series implications)",
     )
     parser.add_argument(
         "--log",
@@ -943,7 +943,7 @@ def _add_triage_db_parser(subparsers) -> None:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Log verdicts without writing tags to Postgres or updating triage_db_state.db",
+        help="Log verdicts without writing tags to Postgres or triaged_posts (still caches GPU triage_scores for fast live/retriage runs)",
     )
 
 
@@ -1109,6 +1109,11 @@ def _add_mine_artists_parser(subparsers) -> None:
         "--skip-wiki", action="store_true", help="Skip local PostgreSQL wiki_pages parsing"
     )
     parser.add_argument(
+        "--skip-punct",
+        action="store_true",
+        help="Skip underscore/hyphen artist punctuation-variant mining",
+    )
+    parser.add_argument(
         "--danbooru-api",
         action="store_true",
         help="Sync all active Danbooru artist tag aliases (/tag_aliases.json) via JSON API (cached in danbooru_wiki_cache.db)",
@@ -1270,6 +1275,11 @@ def _add_update_ratings_parser(subparsers) -> None:
         "-q", "--qmax", type=int, default=250, help="Max questionable rating (Default: 250)"
     )
     parser.add_argument("-s", "--smax", type=int, default=50, help="Max safe rating (Default: 50)")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview how many post ratings would change without modifying PostgreSQL",
+    )
 
 
 def _add_add_rule_parser(subparsers) -> None:

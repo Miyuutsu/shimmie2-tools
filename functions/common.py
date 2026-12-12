@@ -25,6 +25,7 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".jpe", ".png", ".webp"}
 VIDEO_EXTS = {".gif", ".webm", ".mp4", ".flv", ".m4v", ".f4v", ".f4p", ".ogv"}
 
 MD5_REGEX = re.compile(r"(?<![a-fA-F0-9])[a-fA-F0-9]{32}(?![a-fA-F0-9])")
+_PATH_UNSAFE_RE = re.compile(r"[/\\\x00]+")
 
 _XATTR_MD5_KEY = "user.shimmie.md5"
 _XATTR_DHASH_KEY = "user.shimmie.dhash"
@@ -295,6 +296,14 @@ def extract_or_compute_md5(file_path: Path) -> str:
     if match := MD5_REGEX.search(file_path.stem):
         return match.group(0).lower()
     return compute_md5(file_path)
+
+
+def sanitize_path_component(name: str, fallback: str = "unknown") -> str:
+    """Sanitizes a single filesystem path component against separators, nulls, and '.'/'..' traversal."""
+    cleaned = _PATH_UNSAFE_RE.sub("_", (name or "").strip()).strip(". ")
+    if not cleaned or cleaned in {".", ".."}:
+        return fallback
+    return cleaned
 
 
 def abs_no_follow(path: Path) -> Path:

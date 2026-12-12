@@ -15,6 +15,7 @@ from functions.db_cache import (
     load_mappings,
     load_tagmap,
     recalculate_tag_counts,
+    rollback_if_aborted,
 )
 from functions.source_resolver import (
     convert_cdn_url,
@@ -92,15 +93,14 @@ class _FastCurationIndex:
     artist_tagme_tid: int | None
     char_tagme_tid: int | None
     series_tagme_tid: int | None
-    placeholder_tids: frozenset[int]
+    non_real_tids: frozenset[int]
 
     def post_needs_curation(self, tid_set: set[int], current_source: str | None) -> bool:
         """Returns False only when the post is guaranteed to produce zero tag/source/rating changes."""
         if not tid_set.isdisjoint(self.always_dirty_tids):
             return True
 
-        ph_count = len(tid_set & self.placeholder_tids)
-        real_cnt = len(tid_set) - ph_count
+        real_cnt = len(tid_set - self.non_real_tids)
         has_tagme = self.tagme_tid is not None and self.tagme_tid in tid_set
         if (has_tagme and real_cnt >= 15) or (not has_tagme and real_cnt < 15):
             return True
@@ -155,6 +155,12 @@ def _build_fast_index(
         tid
         for tid in (tagme_tid, artist_tagme_tid, char_tagme_tid, series_tagme_tid)
         if tid is not None
+    )
+    non_real_tids = frozenset(
+        tid
+        for t, tid in tag_id_map.items()
+        if tid in placeholder_tids
+        or t.startswith(("tagai:", "booru:", "triage:", "source:", "rating:"))
     )
 
     real_artist_tids: set[int] = set()
@@ -274,7 +280,7 @@ def _build_fast_index(
         artist_tagme_tid=artist_tagme_tid,
         char_tagme_tid=char_tagme_tid,
         series_tagme_tid=series_tagme_tid,
-        placeholder_tids=placeholder_tids,
+        non_real_tids=non_real_tids,
     )
 
 
@@ -667,6 +673,7 @@ def _stream_and_apply_curation(
         )
     finally:
         if affected_tag_ids and not dry_run:
+            rollback_if_aborted(conn)
             print(
                 f"\nRecalculating UI tag counts for {len(affected_tag_ids):,} affected tags "
                 "and pruning orphans..."

@@ -129,8 +129,10 @@ Pass `--xattr` (read/write) or `--xattr-read` (read-only) to cache validated MD5
 # Sync Danbooru artist & character/series aliases, then fast-curate rewritten tags
 ./shimmie_tool.py mine-artists --danbooru-api
 ./shimmie_tool.py mine-characters --include-series-implications
+# Fast pass for rewritten/aliased tags, or full pass to also propagate new character->series / series->series implications
 ./shimmie_tool.py curate-db --rewrites-only --dry-run
 ./shimmie_tool.py curate-db --rewrites-only
+# ./shimmie_tool.py curate-db --dry-run   # full pass for additive implications
 
 # Sync Danbooru/Gelbooru artist, character & series metadata, then fast-curate rewritten tags
 ./shimmie_tool.py mine-artists --danbooru-api

@@ -2,8 +2,10 @@
 
 import hashlib
 import json
+import os
 import random
 import subprocess
+import threading
 from contextlib import suppress
 from pathlib import Path
 
@@ -21,7 +23,8 @@ def compute_danbooru_pixel_hash(image_path: Path) -> str:
     image = pyvips.Image.new_from_file(str(image_path), access="sequential")
 
     if image.get_typeof("icc-profile-data") != 0:
-        image = image.icc_transform("srgb")
+        with suppress(pyvips.Error):
+            image = image.icc_transform("srgb")
     if image.interpretation != "srgb":
         image = image.colourspace("srgb")
     if not image.hasalpha():
@@ -92,27 +95,53 @@ def process_webp(task: tuple[Path, Path]) -> None:
     print(f"\nError creating thumbnail of {src_path}! ({type(last_err).__name__}: {last_err})")
 
 
+def _temp_webp_path(dst_path: Path) -> Path:
+    """Returns a unique same-directory temporary WebP path for atomic writes."""
+    return dst_path.with_name(f".{dst_path.name}.{os.getpid()}.{threading.get_ident()}.tmp.webp")
+
+
 def convert_to_webp(src_path: Path, dst_path: Path) -> None:
-    """Tier 1: Converts images natively using pyvips."""
+    """Tier 1: Converts images natively using pyvips (atomic write)."""
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    image = pyvips.Image.thumbnail(str(src_path), 512, height=512, size="down", fail_on="none")
-    image.webpsave(str(dst_path), Q=92)
+    tmp_path = _temp_webp_path(dst_path)
+    try:
+        image = pyvips.Image.thumbnail(str(src_path), 512, height=512, size="down", fail_on="none")
+        image.webpsave(str(tmp_path), Q=92)
+        tmp_path.replace(dst_path)
+    except Exception:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def fallback_to_webp(src_path: Path, dst_path: Path) -> None:
-    """Tier 2: Fallback using Pillow."""
+    """Tier 2: Fallback using Pillow (atomic write)."""
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    with Image.open(src_path) as im:
-        im.load()
-        im.thumbnail((512, 512), Image.Resampling.LANCZOS)
-        im.save(dst_path, "webp", quality=92, method=4)
+    tmp_path = _temp_webp_path(dst_path)
+    try:
+        with Image.open(src_path) as im:
+            im.load()
+            im.thumbnail((512, 512), Image.Resampling.LANCZOS)
+            im.save(tmp_path, "webp", quality=92, method=4)
+        tmp_path.replace(dst_path)
+    except Exception:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def magick_to_webp(src_path: Path, dst_path: Path) -> None:
-    """Tier 3: Last-resort fallback using ImageMagick CLI."""
+    """Tier 3: Last-resort fallback using ImageMagick CLI (atomic write)."""
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = ["magick", str(src_path), "-resize", "512x512>", "-quality", "92", f"webp:{dst_path}"]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    tmp_path = _temp_webp_path(dst_path)
+    try:
+        cmd = ["magick", str(src_path), "-resize", "512x512>", "-quality", "92", f"webp:{tmp_path}"]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        tmp_path.replace(dst_path)
+    except Exception:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def get_video_resolution(file_path: Path) -> tuple[int | None, int | None]:
@@ -222,17 +251,19 @@ def extract_video_thumbnail(src_path: Path, dst_path: Path) -> None:
     dst_path = Path(dst_path)
     dst_path.parent.mkdir(parents=True, exist_ok=True)
 
+    tmp_path = _temp_webp_path(dst_path)
     try:
         frames = extract_video_frames(src_path, max_frames=1)
         if frames:
             im = frames[0]
             im.thumbnail((512, 512), Image.Resampling.LANCZOS)
-            im.save(dst_path, "webp", quality=92, method=4)
+            im.save(tmp_path, "webp", quality=92, method=4)
+            tmp_path.replace(dst_path)
             return
     except Exception:
-        pass
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
 
-    temp_webp_path = dst_path.with_name(f"{dst_path.name}.webp")
     cmd = [
         "ffmpeg",
         "-y",
@@ -252,7 +283,12 @@ def extract_video_thumbnail(src_path: Path, dst_path: Path) -> None:
         "0",
         "-q:v",
         "92",
-        str(temp_webp_path),
+        str(tmp_path),
     ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    temp_webp_path.replace(dst_path)
+    try:
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        tmp_path.replace(dst_path)
+    except Exception:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise

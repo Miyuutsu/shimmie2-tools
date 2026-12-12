@@ -18,6 +18,7 @@ from functions.db_cache import (
     ensure_tags_in_db,
     get_shimmie_db_credentials,
     recalculate_tag_counts,
+    rollback_if_aborted,
 )
 from functions.source_resolver import get_source_score
 from tools.importer import _clean_merged_tags, _resolve_user_id
@@ -402,10 +403,14 @@ def _find_downscales(
     found_pairs: dict[int, tuple[int, int, int, int, int, int, str]] = {}
 
     if global_scan:
+        if quality_map is not None:
+            live_ids = set(quality_map)
+        else:
+            with pg_conn.cursor() as cur:
+                cur.execute("SELECT id FROM images")
+                live_ids = {int(r[0]) for r in cur.fetchall()}
         all_entries = [
-            (iid, w, h, dh, ar)
-            for iid, (w, h, dh, ar) in dhash_map.items()
-            if quality_map is None or iid in quality_map
+            (iid, w, h, dh, ar) for iid, (w, h, dh, ar) in dhash_map.items() if iid in live_ids
         ]
         _match_bucket_downscales(
             all_entries,
@@ -459,22 +464,60 @@ def _find_downscales(
                         quality_map=quality_map,
                     )
 
-    # Resolve transitive chains (small -> mid -> master becomes small -> master)
+    same_res_cnt = sum(
+        1 for _, sw, sh, mw, mh, _, _ in found_pairs.values() if sw == mw and sh == mh
+    )
+    print(
+        f"  -> Identified {len(found_pairs):,} candidate duplicate(s) "
+        f"({len(found_pairs) - same_res_cnt:,} downscale, {same_res_cnt:,} same-res)."
+    )
+    return found_pairs
+
+
+def _collapse_transitive_chains(
+    dhash_conn: sqlite3.Connection,
+    pairs: dict[int, tuple[int, int, int, int, int, int, str]],
+) -> dict[int, tuple[int, int, int, int, int, int, str]]:
+    """Collapses verified small -> mid -> master chains and recomputes true Hamming distance."""
+    if not pairs:
+        return {}
+
+    hop_ids: set[int] = set()
+    for small_id, (master_id, *_) in pairs.items():
+        if master_id in pairs:
+            hop_ids.add(small_id)
+            curr = master_id
+            seen = {small_id}
+            while curr in pairs and curr not in seen:
+                seen.add(curr)
+                curr = pairs[curr][0]
+            hop_ids.add(curr)
+
+    dhash_lookup: dict[int, int] = {}
+    if hop_ids:
+        id_list = list(hop_ids)
+        for i in range(0, len(id_list), 900):
+            chunk = id_list[i : i + 900]
+            ph = ",".join(["?"] * len(chunk))
+            for iid, dhex in dhash_conn.execute(
+                f"SELECT image_id, dhash_hex FROM image_dhashes WHERE image_id IN ({ph})",
+                chunk,
+            ):
+                if dhex and len(dhex) == 16:
+                    dhash_lookup[int(iid)] = int(dhex, 16)
+
     resolved: dict[int, tuple[int, int, int, int, int, int, str]] = {}
-    for small_id, (master_id, sw, sh, mw, mh, dist, artist) in found_pairs.items():
+    for small_id, (master_id, sw, sh, mw, mh, dist, artist) in pairs.items():
         seen = {small_id}
         curr_m, curr_mw, curr_mh = master_id, mw, mh
-        while curr_m in found_pairs and curr_m not in seen:
+        while curr_m in pairs and curr_m not in seen:
             seen.add(curr_m)
-            nxt_m, _, _, nxt_mw, nxt_mh, _, _ = found_pairs[curr_m]
+            nxt_m, _, _, nxt_mw, nxt_mh, _, _ = pairs[curr_m]
             curr_m, curr_mw, curr_mh = nxt_m, nxt_mw, nxt_mh
-        resolved[small_id] = (curr_m, sw, sh, curr_mw, curr_mh, dist, artist)
-
-    same_res_cnt = sum(1 for _, sw, sh, mw, mh, _, _ in resolved.values() if sw == mw and sh == mh)
-    print(
-        f"  -> Identified {len(resolved):,} duplicate(s) "
-        f"({len(resolved) - same_res_cnt:,} downscale, {same_res_cnt:,} same-res)."
-    )
+        final_dist = dist
+        if curr_m != master_id and small_id in dhash_lookup and curr_m in dhash_lookup:
+            final_dist = (dhash_lookup[small_id] ^ dhash_lookup[curr_m]).bit_count()
+        resolved[small_id] = (curr_m, sw, sh, curr_mw, curr_mh, final_dist, artist)
     return resolved
 
 
@@ -901,21 +944,35 @@ def _merge_downscales_to_masters(
     return merged_count
 
 
-def _clear_downscale_tags(pg_conn, tag_name: str, clear_cache: bool) -> None:
+def _clear_downscale_tags(
+    pg_conn, tag_name: str, clear_cache: bool, *, dry_run: bool = False
+) -> None:
     """Removes triage:downscale from Postgres and resets downscale_pairs (preserving dHash cache unless --clear-cache)."""
     with pg_conn.cursor() as cur:
         cur.execute("SELECT id, count FROM tags WHERE tag = %s", (tag_name,))
         if row := cur.fetchone():
             tid, cnt = int(row[0]), int(row[1] or 0)
-            cur.execute("DELETE FROM image_tags WHERE tag_id = %s", (tid,))
-            cur.execute("DELETE FROM tags WHERE id = %s", (tid,))
-            pg_conn.commit()
-            print(f"[✓] Removed '{tag_name}' ({cnt:,} links) from PostgreSQL.")
+            if dry_run:
+                print(f"[DRY RUN] Would remove '{tag_name}' ({cnt:,} links) from PostgreSQL.")
+            else:
+                cur.execute("DELETE FROM image_tags WHERE tag_id = %s", (tid,))
+                cur.execute("DELETE FROM tags WHERE id = %s", (tid,))
+                pg_conn.commit()
+                print(f"[✓] Removed '{tag_name}' ({cnt:,} links) from PostgreSQL.")
         else:
             print(f"[✓] Tag '{tag_name}' not found in PostgreSQL.")
 
     if DHASH_INDEX_PATH.is_file():
         with sqlite3.connect(DHASH_INDEX_PATH) as conn:
+            pairs_cnt = int(conn.execute("SELECT COUNT(*) FROM downscale_pairs").fetchone()[0])
+            dhash_cnt = int(conn.execute("SELECT COUNT(*) FROM image_dhashes").fetchone()[0])
+            if dry_run:
+                cache_note = f" and {dhash_cnt:,} dHashes" if clear_cache else ""
+                print(
+                    f"[DRY RUN] Would clear {pairs_cnt:,} downscale_pairs{cache_note} "
+                    f"in {DHASH_INDEX_PATH}."
+                )
+                return
             conn.execute("DELETE FROM downscale_pairs")
             if clear_cache:
                 conn.execute("DELETE FROM image_dhashes")
@@ -940,19 +997,34 @@ def run_dedup_db(args) -> None:
     downscale_tag = f"{tag_prefix}:downscale"
     clear_tags = bool(getattr(args, "clear_tags", False))
     clear_cache = bool(getattr(args, "clear_cache", False))
+    dry_run = bool(getattr(args, "dry_run", False))
 
     pg_conn = psycopg2.connect(**db_config)
     if clear_tags or clear_cache:
         try:
             if clear_tags:
-                _clear_downscale_tags(pg_conn, downscale_tag, clear_cache=clear_cache)
+                _clear_downscale_tags(
+                    pg_conn, downscale_tag, clear_cache=clear_cache, dry_run=dry_run
+                )
             elif DHASH_INDEX_PATH.is_file():
                 with sqlite3.connect(DHASH_INDEX_PATH) as conn:
-                    conn.execute("DELETE FROM image_dhashes")
-                    conn.execute("DELETE FROM downscale_pairs")
-                    conn.commit()
-                    conn.execute("VACUUM")
-                print(f"[✓] Cleared {DHASH_INDEX_PATH}.")
+                    pairs_cnt = int(
+                        conn.execute("SELECT COUNT(*) FROM downscale_pairs").fetchone()[0]
+                    )
+                    dhash_cnt = int(
+                        conn.execute("SELECT COUNT(*) FROM image_dhashes").fetchone()[0]
+                    )
+                    if dry_run:
+                        print(
+                            f"[DRY RUN] Would clear {dhash_cnt:,} dHashes and "
+                            f"{pairs_cnt:,} downscale_pairs in {DHASH_INDEX_PATH}."
+                        )
+                    else:
+                        conn.execute("DELETE FROM image_dhashes")
+                        conn.execute("DELETE FROM downscale_pairs")
+                        conn.commit()
+                        conn.execute("VACUUM")
+                        print(f"[✓] Cleared {DHASH_INDEX_PATH}.")
         finally:
             pg_conn.close()
         return
@@ -965,7 +1037,6 @@ def run_dedup_db(args) -> None:
         print(f"[ERROR] Thumbnails directory not found at {thumbs_dir}")
         return
 
-    dry_run = bool(getattr(args, "dry_run", False))
     index_only = bool(getattr(args, "index_only", False))
     skip_index = bool(getattr(args, "skip_index", False))
     merge_to_master = bool(getattr(args, "merge_to_master", False))
@@ -1003,6 +1074,7 @@ def run_dedup_db(args) -> None:
                 max_block_diff=max_block_diff,
             )
 
+        pairs = _collapse_transitive_chains(dhash_conn, pairs)
         mode_lbl = "DRY RUN" if dry_run else "LIVE APPLY"
 
         same_res_meta: dict[int, tuple[str, int]] = {}
@@ -1070,7 +1142,11 @@ def run_dedup_db(args) -> None:
                         master_w = excluded.master_w,
                         master_h = excluded.master_h,
                         hamming = excluded.hamming,
-                        artist = excluded.artist
+                        artist = excluded.artist,
+                        merged = CASE
+                            WHEN downscale_pairs.master_id != excluded.master_id THEN 0
+                            ELSE downscale_pairs.merged
+                        END
                     """,
                     [
                         (sid, mid, sw, sh, mw, mh, dist, artist)
@@ -1111,6 +1187,7 @@ def run_dedup_db(args) -> None:
                         )
     finally:
         if affected_tag_ids and not dry_run:
+            rollback_if_aborted(pg_conn)
             print(
                 f"\nRecalculating tag usage counts for {len(affected_tag_ids):,} touched tag(s)..."
             )

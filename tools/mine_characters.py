@@ -419,6 +419,7 @@ def run_mine_characters(args) -> None:
     # 2. Build tagmap.db entries from character/series aliases (+ optional series->series)
     tagmap_entries: list[tuple[str, str, float, int]] = []
     filter_to_db = db_tag_counts is not None and not all_danbooru
+    added_series_keys: set[str] = set()
 
     if not skip_aliases:
         for ant in sorted(char_aliases):
@@ -446,8 +447,6 @@ def run_mine_characters(args) -> None:
                 for x in pair
             }
         )
-        added_series_keys: set[str] = set()
-
         for ant in sorted(series_aliases):
             con = TagCurationContext._clean_series_name(_resolve_chain(ant, series_aliases))
             clean_ant = TagCurationContext._clean_series_name(ant)

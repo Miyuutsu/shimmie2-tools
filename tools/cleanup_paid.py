@@ -7,6 +7,7 @@ undo_manifest.jsonl for crash-safe full reversal.
 
 import shutil
 import sqlite3
+import stat
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -78,6 +79,7 @@ def _run_move_or_dry_run(args, apply: bool) -> None:
     moved_count = 0
     skipped_unimported = 0
     skipped_missing = 0
+    skipped_modified = 0
 
     dry_log_path = staging_dir / "cleanup_dry_run.log"
     undo_path = review_dir / "undo_manifest.jsonl"
@@ -91,18 +93,38 @@ def _run_move_or_dry_run(args, apply: bool) -> None:
             psycopg2.connect(**db_cfg) as pg_conn,
         ):
             scur = sconn.execute(
-                "SELECT original_path, staged_path, md5 FROM staged_files WHERE staging_dir = ?",
+                """
+                SELECT original_path, staged_path, md5, file_size, mtime_ns
+                FROM staged_files
+                WHERE staging_dir = ?
+                """,
                 (str(staging_dir),),
             )
 
             while batch := scur.fetchmany(10000):
                 imported = _fetch_imported_hashes([r[2].lower() for r in batch], pg_conn)
 
-                for orig_str, staged_str, md5_raw in batch:
+                for orig_str, staged_str, md5_raw, expected_size, expected_mtime in batch:
                     orig = Path(orig_str)
                     md5 = md5_raw.lower()
-                    if not orig.is_file():
+                    try:
+                        st = orig.stat()
+                    except OSError:
                         skipped_missing += 1
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        skipped_missing += 1
+                        continue
+                    if (expected_size and st.st_size != int(expected_size)) or (
+                        expected_mtime and st.st_mtime_ns != int(expected_mtime)
+                    ):
+                        skipped_modified += 1
+                        if not apply and dry_handle is not None:
+                            dry_handle.write(
+                                f"[SKIP_MODIFIED] {orig} "
+                                f"(size={st.st_size} vs {expected_size}, "
+                                f"mtime={st.st_mtime_ns} vs {expected_mtime})\n"
+                            )
                         continue
 
                     reason = ""
@@ -166,6 +188,8 @@ def _run_move_or_dry_run(args, apply: bool) -> None:
     print(f"Verified ready to move to review dir: {ready_count:,}")
     print(f"Left untouched (not yet imported):    {skipped_unimported:,}")
     print(f"Already absent from original path:    {skipped_missing:,}")
+    if skipped_modified:
+        print(f"Skipped (modified since staging):     {skipped_modified:,}")
     print(f"Review directory:                     {review_dir}")
 
     if not apply:

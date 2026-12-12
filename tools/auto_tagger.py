@@ -1,6 +1,7 @@
 """Tool to automatically generate missing .txt sidecars for images and videos using in-process AI."""
 
 import os
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from functions.common import (
     CACHE_PATH,
     IMAGE_EXTS,
     VIDEO_EXTS,
-    extract_or_compute_md5,
+    compute_md5,
     sort_paths_by_disk_order,
 )
 from functions.db_cache import (
@@ -29,17 +30,52 @@ from functions.db_cache import (
 from functions.tags_curation import load_tag_groups_metadata
 
 
+def _has_media_sibling(media_path: Path) -> bool:
+    """Returns True if another media file in the same directory shares media_path's stem."""
+    cur_suffix = media_path.suffix
+    for ext in IMAGE_EXTS | VIDEO_EXTS:
+        for variant in (ext, ext.upper()):
+            if variant != cur_suffix and media_path.with_suffix(variant).exists():
+                return True
+    return False
+
+
 def _collect_missing_sidecars(target_dir: Path, allowed_extensions: set[str]) -> list[Path]:
-    """Finds all valid media files missing a .txt sidecar without touching HDD targets unnecessarily."""
+    """Finds media files missing a .txt sidecar without dereferencing symlinks before disk sorting."""
     if not target_dir or not target_dir.is_dir():
         return []
+
+    all_media_exts = IMAGE_EXTS | VIDEO_EXTS
+    scanned: list[tuple[Path, str]] = []
+    stem_counts: Counter[Path] = Counter()
+    stack = [target_dir]
+
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name != "thumbnails":
+                            stack.append(Path(entry.path))
+                        continue
+                    if not (entry.is_symlink() or entry.is_file(follow_symlinks=False)):
+                        continue
+                    suffix = os.path.splitext(entry.name)[1].lower()
+                    if suffix in all_media_exts:
+                        p = Path(entry.path)
+                        stem_counts[p.with_suffix("")] += 1
+                        if suffix in allowed_extensions:
+                            scanned.append((p, suffix))
+        except OSError:
+            continue
+
     missing: list[Path] = []
-    for f in target_dir.rglob("*"):
-        if "thumbnails" in f.parts or f.suffix.lower() not in allowed_extensions:
+    for f, _ in scanned:
+        has_sibling = stem_counts[f.with_suffix("")] > 1
+        if f.with_name(f"{f.name}.txt").exists():
             continue
-        if f.with_suffix(".txt").exists() or f.with_name(f"{f.name}.txt").exists():
-            continue
-        if not f.is_file():
+        if not has_sibling and f.with_suffix(".txt").exists():
             continue
         missing.append(f)
     return missing
@@ -110,7 +146,11 @@ def _tag_file_group(
                 final_tags.extend(f"{char_prefix}{c}" for c in preds.approved_chars)
                 final_tags.extend(f"{tag_prefix}{g}" for g in preds.approved_gens)
 
-                sidecar_path = src_path.with_suffix(".txt")
+                sidecar_path = (
+                    src_path.with_name(f"{src_path.name}.txt")
+                    if _has_media_sibling(src_path)
+                    else src_path.with_suffix(".txt")
+                )
                 sidecar_path.write_text(", ".join(final_tags), encoding="utf-8")
                 written_count += 1
 
@@ -152,16 +192,19 @@ def run_auto_tagger(args) -> None:
         print("[✓] All target files already have sidecars. No action needed.")
         return
 
-    missing_sidecars = sort_paths_by_disk_order(missing_sidecars)
+    missing_sidecars = [f for f in sort_paths_by_disk_order(missing_sidecars) if f.is_file()]
+    if not missing_sidecars:
+        print("[✓] All target files already have sidecars. No action needed.")
+        return
     threads = getattr(args, "threads", max(1, (os.cpu_count() or 1) // 2))
 
     print(f"[INFO] Found {len(missing_sidecars):,} files missing sidecars. Checking DB status...")
     with ThreadPoolExecutor(max_workers=threads) as pool:
         md5_list = list(
             tqdm.tqdm(
-                pool.map(extract_or_compute_md5, missing_sidecars),
+                pool.map(compute_md5, missing_sidecars),
                 total=len(missing_sidecars),
-                desc="Extracting Hashes",
+                desc="Computing Hashes",
                 leave=False,
             )
         )

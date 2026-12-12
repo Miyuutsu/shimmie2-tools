@@ -66,6 +66,32 @@ def _is_legitimate_history_tag(
     return False
 
 
+def _analyze_tag_history(
+    bad_tag: str,
+    entries: list[tuple[str, str]],
+    ctx: TagCurationContext,
+    raw_expand_cache: dict[str, tuple[str, ...]],
+) -> tuple[bool, set[str]]:
+    """Walks tag_histories chronologically, returning (is_legitimate, pre_poison_tokens)."""
+    if not entries:
+        return False, set()
+
+    bad_lower = bad_tag.lower()
+    last_clean: set[str] = set()
+    for idx, (tags_str, user_ip) in enumerate(entries):
+        tokens = {t.strip().lower() for t in (tags_str or "").split() if t.strip()}
+        legit_here = _is_legitimate_history_tag(bad_tag, tokens, ctx, raw_expand_cache)
+        has_bad = bad_lower in tokens or legit_here
+        if not has_bad:
+            last_clean = tokens
+            continue
+        if legit_here and (idx == 0 or user_ip != "127.0.0.1"):
+            return True, set()
+        return False, last_clean
+
+    return False, last_clean
+
+
 def _revert_single_tag(
     cur, raw_spec: str, ctx: TagCurationContext, merged_map: dict[str, str]
 ) -> None:
@@ -111,12 +137,18 @@ def _revert_single_tag(
     )
 
     cur.execute("""
-        SELECT DISTINCT ON (th.image_id) th.image_id, th.tags
+        SELECT
+            th.image_id,
+            array_agg(th.tags ORDER BY th.id ASC),
+            array_agg(COALESCE(th.user_ip, '') ORDER BY th.id ASC)
         FROM tag_histories th
         JOIN tmp_rev_cand trc ON th.image_id = trc.img_id
-        ORDER BY th.image_id, th.id DESC
+        GROUP BY th.image_id
     """)
-    hist_map = dict(cur.fetchall())
+    hist_map: dict[int, list[tuple[str, str]]] = {
+        int(iid): list(zip(tags_arr or (), ip_arr or (), strict=True))
+        for iid, tags_arr, ip_arr in cur.fetchall()
+    }
 
     poisoned_ids: list[int] = []
     restore_pairs: list[tuple[int, str]] = []
@@ -125,14 +157,12 @@ def _revert_single_tag(
     raw_expand_cache: dict[str, tuple[str, ...]] = {}
 
     for img_id in affected_ids:
-        hist_str = hist_map.get(img_id) or ""
-        hist_tokens = {t.strip().lower() for t in hist_str.split() if t.strip()}
+        hist_entries = hist_map.get(img_id, [])
+        is_legit, restore_tokens = _analyze_tag_history(
+            bad_tag, hist_entries, ctx, raw_expand_cache
+        )
 
-        if (
-            not explicit_restore
-            and hist_tokens
-            and _is_legitimate_history_tag(bad_tag, hist_tokens, ctx, raw_expand_cache)
-        ):
+        if not explicit_restore and is_legit:
             continue
 
         poisoned_ids.append(img_id)
@@ -141,8 +171,8 @@ def _revert_single_tag(
                 clean_r = r_tok[:255]
                 restore_pairs.append((img_id, clean_r))
                 touched_tag_names.add(clean_r)
-        elif hist_tokens:
-            curated_hist = list(hist_tokens)
+        elif restore_tokens:
+            curated_hist = list(restore_tokens)
             apply_tag_curation(curated_hist, merged_map, context=ctx, single_tag_cache=single_cache)
             for c_tok in curated_hist:
                 if c_tok != bad_tag and not c_tok.startswith(("source:", "rating:")):

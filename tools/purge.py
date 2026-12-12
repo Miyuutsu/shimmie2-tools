@@ -7,7 +7,13 @@ from pathlib import Path
 import psycopg2
 import tqdm
 
-from functions.common import ROOT_DIR, BlacklistConfig, expand_tags_for_blacklist, load_blacklist
+from functions.common import (
+    ROOT_DIR,
+    BlacklistConfig,
+    expand_tags_for_blacklist,
+    load_blacklist,
+    resolve_log_path,
+)
 from functions.db_cache import get_shimmie_db_credentials, recalculate_tag_counts
 
 SAFE_HASH_RE = re.compile(r"^[a-fA-F0-9]{32,64}$")
@@ -376,7 +382,11 @@ def purge_images(args) -> None:
 
         if args.dry_run:
             _write_dry_run_report(
-                cur, trash_images, sorted_breakdown, blacklist_cfg, Path("purge_dry_run.txt")
+                cur,
+                trash_images,
+                sorted_breakdown,
+                blacklist_cfg,
+                resolve_log_path(None, "purge_dry_run.txt"),
             )
             return
 

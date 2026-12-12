@@ -30,6 +30,7 @@ from functions.db_cache import (
     get_shimmie_db_credentials,
     load_rating_weights,
     recalculate_tag_counts,
+    rollback_if_aborted,
 )
 from functions.tags_curation import load_tag_groups_metadata
 from tools.triage import (
@@ -359,7 +360,9 @@ def _filter_already_checked(
     return [r for r in rows if r[0] not in checked]
 
 
-def _clear_triage_tags(pg_conn, tag_prefix: str, *, clear_cache: bool = False) -> None:
+def _clear_triage_tags(
+    pg_conn, tag_prefix: str, *, clear_cache: bool = False, dry_run: bool = False
+) -> None:
     """Removes <tag_prefix>:* tags from Postgres and resets triaged_posts (keeping GPU cache by default)."""
     like_pattern = f"{tag_prefix}:%"
     with pg_conn.cursor() as cur:
@@ -370,16 +373,31 @@ def _clear_triage_tags(pg_conn, tag_prefix: str, *, clear_cache: bool = False) -
         else:
             tag_ids = [int(r[0]) for r in found]
             total_links = sum(int(r[2] or 0) for r in found)
-            print(
-                f"[*] Removing {len(tag_ids):,} '{like_pattern}' tag(s) ({total_links:,} links)..."
-            )
-            cur.execute("DELETE FROM image_tags WHERE tag_id = ANY(%s)", (tag_ids,))
-            cur.execute("DELETE FROM tags WHERE id = ANY(%s)", (tag_ids,))
-            pg_conn.commit()
-            print("[✓] Removed triage tags from PostgreSQL.")
+            if dry_run:
+                print(
+                    f"[DRY RUN] Would remove {len(tag_ids):,} '{like_pattern}' tag(s) "
+                    f"({total_links:,} links) from PostgreSQL."
+                )
+            else:
+                print(
+                    f"[*] Removing {len(tag_ids):,} '{like_pattern}' tag(s) ({total_links:,} links)..."
+                )
+                cur.execute("DELETE FROM image_tags WHERE tag_id = ANY(%s)", (tag_ids,))
+                cur.execute("DELETE FROM tags WHERE id = ANY(%s)", (tag_ids,))
+                pg_conn.commit()
+                print("[✓] Removed triage tags from PostgreSQL.")
 
     if TRIAGE_DB_STATE_PATH.is_file():
         with sqlite3.connect(TRIAGE_DB_STATE_PATH) as conn:
+            posts_cnt = int(conn.execute("SELECT COUNT(*) FROM triaged_posts").fetchone()[0])
+            scores_cnt = int(conn.execute("SELECT COUNT(*) FROM triage_scores").fetchone()[0])
+            if dry_run:
+                cache_note = f" and {scores_cnt:,} GPU scores" if clear_cache else ""
+                print(
+                    f"[DRY RUN] Would clear {posts_cnt:,} triaged_posts{cache_note} "
+                    f"in {TRIAGE_DB_STATE_PATH}."
+                )
+                return
             conn.execute("DELETE FROM triaged_posts")
             if clear_cache:
                 conn.execute("DELETE FROM triage_scores")
@@ -516,16 +534,26 @@ def run_triage_db(args) -> None:
             pg_conn.close()
         return
 
+    dry_run = bool(getattr(args, "dry_run", False))
     if clear_tags or clear_cache:
         try:
             if clear_tags:
-                _clear_triage_tags(pg_conn, tag_prefix, clear_cache=clear_cache)
+                _clear_triage_tags(pg_conn, tag_prefix, clear_cache=clear_cache, dry_run=dry_run)
             elif TRIAGE_DB_STATE_PATH.is_file():
                 with sqlite3.connect(TRIAGE_DB_STATE_PATH) as conn:
-                    conn.execute("DELETE FROM triage_scores")
-                    conn.commit()
-                    conn.execute("VACUUM")
-                print(f"[✓] Cleared GPU score cache in {TRIAGE_DB_STATE_PATH}.")
+                    scores_cnt = int(
+                        conn.execute("SELECT COUNT(*) FROM triage_scores").fetchone()[0]
+                    )
+                    if dry_run:
+                        print(
+                            f"[DRY RUN] Would clear {scores_cnt:,} cached GPU score(s) "
+                            f"in {TRIAGE_DB_STATE_PATH}."
+                        )
+                    else:
+                        conn.execute("DELETE FROM triage_scores")
+                        conn.commit()
+                        conn.execute("VACUUM")
+                        print(f"[✓] Cleared GPU score cache in {TRIAGE_DB_STATE_PATH}.")
         finally:
             pg_conn.close()
         return
@@ -549,7 +577,6 @@ def run_triage_db(args) -> None:
     granular_tags = bool(getattr(args, "granular_tags", False))
     conservative = not bool(getattr(args, "strict", False))
     retriage = bool(getattr(args, "retriage", False))
-    dry_run = bool(getattr(args, "dry_run", False))
 
     exclude_tag_names = _parse_tag_csv(getattr(args, "exclude_tag", ""))
     target_tag_name = (getattr(args, "target_tag", "") or "").strip() or None
@@ -1073,6 +1100,7 @@ def run_triage_db(args) -> None:
                         break
     finally:
         if affected_tag_ids and not dry_run:
+            rollback_if_aborted(pg_conn)
             print(
                 f"\nRecalculating tag usage counts for {len(affected_tag_ids):,} triage tag(s)..."
             )

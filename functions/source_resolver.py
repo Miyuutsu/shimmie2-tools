@@ -284,18 +284,27 @@ SOURCE_PRIORITY = {
 }
 
 FILENAME_SOURCE_PATTERNS = (
-    (re.compile(r"fanbox/(\d+)/(\d+)_"), "https://pawchive.pw/fanbox/user/{0}/post/{1}"),
-    (re.compile(r"fanbox/[^/]+?\((\d+)\)/(\d+)"), "https://pawchive.pw/fanbox/user/{0}/post/{1}"),
-    (re.compile(r"fanbox/([^/\s()]+)/(\d+)"), "https://www.fanbox.cc/@{0}/posts/{1}"),
-    (re.compile(r"fantia/(?:[^/]+/)?(\d+)(?:/|_)"), "https://fantia.jp/posts/{0}"),
-    (re.compile(r"gelbooru_(\d+)_"), "https://gelbooru.com/index.php?page=post&s=view&id={}"),
-    (re.compile(r"konachan_(\d+)_"), "https://konachan.com/post/show/{}"),
-    (re.compile(r"yandere_(\d+)_"), "https://yande.re/post/show/{}"),
+    (re.compile(r"fanbox/(\d+)/(\d+)_"), "https://pawchive.pw/fanbox/user/{0}/post/{1}", 1),
+    (
+        re.compile(r"fanbox/[^/]+?\((\d+)\)/(\d+)"),
+        "https://pawchive.pw/fanbox/user/{0}/post/{1}",
+        1,
+    ),
+    (re.compile(r"fanbox/([^/\s()]+)/(\d+)"), "https://www.fanbox.cc/@{0}/posts/{1}", 1),
+    (re.compile(r"fantia/(?:[^/]+/)?(\d+)(?:/|_)"), "https://fantia.jp/posts/{0}", 0),
+    (re.compile(r"gelbooru_(\d+)_"), "https://gelbooru.com/index.php?page=post&s=view&id={}", None),
+    (re.compile(r"konachan_(\d+)_"), "https://konachan.com/post/show/{}", None),
+    (re.compile(r"yandere_(\d+)_"), "https://yande.re/post/show/{}", None),
     (
         re.compile(r"(?:^|[/\\])(\d{5,9})_p\d{1,3}(?:[_.\s-]|$)", re.IGNORECASE),
         "https://www.pixiv.net/en/artworks/{}",
+        None,
     ),
-    (re.compile(r"pixiv_?(?:id_?)?(\d+)", re.IGNORECASE), "https://www.pixiv.net/en/artworks/{}"),
+    (
+        re.compile(r"pixiv_?(?:id_?)?(\d+)", re.IGNORECASE),
+        "https://www.pixiv.net/en/artworks/{}",
+        None,
+    ),
 )
 
 BARE_PIXIV_FILENAME_RE = re.compile(r"(?:^|[/\\])(\d{6,9})_\d{1,3}(?:[_.\s-]|$)")
@@ -443,9 +452,12 @@ def convert_filename_to_source(filename: str, *, allow_heuristic: bool = True) -
     if not isinstance(filename, str):
         return None
 
-    for pattern, url_fmt in FILENAME_SOURCE_PATTERNS:
+    for pattern, url_fmt, date_check_idx in FILENAME_SOURCE_PATTERNS:
         if match := pattern.search(filename):
-            return url_fmt.format(*match.groups())
+            groups = match.groups()
+            if date_check_idx is not None and looks_like_yyyymmdd(groups[date_check_idx]):
+                continue
+            return url_fmt.format(*groups)
 
     if match := BARE_PIXIV_FILENAME_RE.search(filename):
         cand_id = match.group(1)
@@ -816,6 +828,14 @@ def resolve_prefixed_tag(tag: str) -> str | None:
             return "_DROP_"
         target_artist = f"artist:{clean_artist}"
         return target_artist if target_artist != tag_clean else None
+
+    if prefix_lower == "source":
+        raw_src = val.strip()
+        if not raw_src:
+            return "_DROP_"
+        norm_url = convert_cdn_url(raw_src)
+        target_src = f"source:{norm_url}"
+        return target_src if target_src != tag_clean else None
 
     if prefix_lower in {"http", "https"} and val_lower.startswith("//"):
         return f"source:{convert_cdn_url(tag_clean)}"

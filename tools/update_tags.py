@@ -14,6 +14,7 @@ from functions.db_cache import (
     load_tagmap,
     post_has_tags,
     recalculate_tag_counts,
+    rollback_if_aborted,
     row_to_post_dict,
 )
 from functions.source_resolver import convert_cdn_url, get_source_score, is_recognized_prefix
@@ -472,23 +473,21 @@ def _run_triage_cache_audit(
             (model_name,),
         )
         with tqdm.tqdm(
-            total=min(limit, total_cached) if limit else total_cached,
+            total=limit if limit else total_cached,
             desc="Auditing triage_scores",
             unit="post",
         ) as pbar:
             while batch := scur.fetchmany(5000):
                 if limit and processed >= limit:
                     break
-                if limit and processed + len(batch) > limit:
-                    batch = batch[: limit - processed]
 
                 scores_by_hash = {}
                 for hsh, blob in batch:
                     if parsed := _unpack_scores_blob(blob, has_eva=True):
                         scores_by_hash[str(hsh).lower()] = parsed
                 if not scores_by_hash:
-                    processed += len(batch)
-                    pbar.update(len(batch))
+                    if not limit:
+                        pbar.update(len(batch))
                     continue
 
                 where_parts = ["i.hash = ANY(%s)"]
@@ -516,6 +515,8 @@ def _run_triage_cache_audit(
                     tuple(params),
                 )
                 pg_rows = pg_cur.fetchall()
+                if limit and processed + len(pg_rows) > limit:
+                    pg_rows = pg_rows[: limit - processed]
 
                 plans: list[tuple[int, set[str], set[str], list[str], str | None, str | None]] = []
                 flag_pairs: list[tuple[int, str]] = []
@@ -610,8 +611,10 @@ def _run_triage_cache_audit(
                             pg_conn, pg_cur, plans, tag_id_map, affected_tag_ids, user_id
                         )
 
-                processed += len(batch)
-                pbar.update(len(batch))
+                processed += len(pg_rows)
+                pbar.update(len(pg_rows) if limit else len(batch))
+                if limit and processed >= limit:
+                    break
 
     print(
         f"  -> Audited {processed:,} cached post(s): flagged {flagged_cnt:,} mistagged, "
@@ -685,6 +688,7 @@ def run_update_tags(args) -> None:
                 )
     finally:
         if affected_tag_ids and not dry_run:
+            rollback_if_aborted(pg_conn)
             print(
                 f"\nRecalculating tag usage counts for {len(affected_tag_ids):,} touched tag(s)..."
             )

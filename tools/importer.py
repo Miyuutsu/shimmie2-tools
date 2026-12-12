@@ -1,8 +1,11 @@
 """Native Shimmie2 importer supporting direct batch imports, CSV imports, and duplicate MD5 tag merging."""
 
 import csv
+import os
 import shutil
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -12,7 +15,7 @@ import psycopg2.extras
 import tqdm
 from PIL import Image
 
-from functions.common import VIDEO_EXTS, extract_or_compute_md5, read_xattr_media_meta
+from functions.common import VIDEO_EXTS, compute_md5, read_xattr_media_meta
 from functions.db_cache import (
     ensure_tags_in_db,
     get_shimmie_db_credentials,
@@ -219,11 +222,24 @@ def _resolve_user_id(cur, username: str | None) -> int:
     )
 
 
+def _atomic_copy(src: Path, dst: Path) -> None:
+    """Atomically copies src to dst via a same-directory temp file so crashes never leave partial files."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst.with_name(f".{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        shutil.copy2(src, tmp_path)
+        tmp_path.replace(dst)
+    except Exception:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _stage_new_file_and_thumb(
     item: ImportItem,
     shimmie_root: Path,
 ) -> tuple[ImportItem, MediaSpecs] | None:
-    """Copies a new media file and its WebP thumbnail into Shimmie2's data/ fanout directories."""
+    """Atomically copies a new media file and its WebP thumbnail into Shimmie2's data/ fanout directories."""
     specs = probe_media_specs(item.file_path)
     if specs is None:
         print(f"\n[WARNING] Could not read media dimensions for {item.file_path}. Skipping.")
@@ -236,12 +252,12 @@ def _stage_new_file_and_thumb(
     dst_img.parent.mkdir(parents=True, exist_ok=True)
     dst_thumb.parent.mkdir(parents=True, exist_ok=True)
 
-    if not dst_img.is_file():
-        shutil.copy2(item.file_path, dst_img)
+    if not dst_img.is_file() or dst_img.stat().st_size == 0:
+        _atomic_copy(item.file_path, dst_img)
 
-    if not dst_thumb.is_file():
+    if not dst_thumb.is_file() or dst_thumb.stat().st_size == 0:
         if item.thumb_path and item.thumb_path.is_file():
-            shutil.copy2(item.thumb_path, dst_thumb)
+            _atomic_copy(item.thumb_path, dst_thumb)
         else:
             process_webp((item.file_path, dst_thumb))
 
@@ -304,7 +320,7 @@ def import_items_to_shimmie(
     # 1. Ensure MD5s are populated and deduplicate items within the batch by MD5
     by_md5: dict[str, ImportItem] = {}
     for item in tqdm.tqdm(items, desc="Verifying Hashes", leave=False):
-        item.md5 = (item.md5 or extract_or_compute_md5(item.file_path)).lower()
+        item.md5 = (item.md5 or compute_md5(item.file_path)).lower()
 
         if item.md5 in by_md5:
             prev = by_md5[item.md5]

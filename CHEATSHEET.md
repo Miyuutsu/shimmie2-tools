@@ -153,7 +153,7 @@ Run in this order so split aliases unify before `dedup-db`, and duplicates are p
 ./shimmie_tool.py sync-booru --validate-tags --dry-run
 ./shimmie_tool.py sync-booru --validate-tags
 
-# Fast pass for newly added alias rewrites (seconds), or full pass for parent series propagation
+# --rewrites-only applies aliases/drops in seconds; run full curate-db (no flag) to propagate additive character->series / series->series implications
 ./shimmie_tool.py curate-db --rewrites-only --dry-run
 ./shimmie_tool.py curate-db --rewrites-only
 ./shimmie_tool.py curate-db --dry-run

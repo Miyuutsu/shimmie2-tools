@@ -2,24 +2,23 @@
 
 import csv
 import html
-import json
 import os
 import re
 import sqlite3
-import time
 from collections import defaultdict
 from pathlib import Path
 
 import psycopg2
-import requests
 import tqdm
 
 from functions.common import ADB_PATH, CACHE_PATH, CDB_PATH, TAGMAP_DB_PATH, resolve_log_path
 from functions.db_cache import (
     get_shimmie_db_credentials,
     init_posts_cache,
+    load_existing_artists_db,
     load_rating_weights,
     load_tagmap,
+    quote_ident,
     save_tagmap_entries,
 )
 from functions.source_resolver import convert_cdn_url, get_source_score
@@ -29,14 +28,11 @@ from tools.mine_artists import (
     _build_danbooru_auth,
     _danbooru_get_json,
     _init_danbooru_cache,
-    _quote_ident,
     _resolve_chain,
+    http_get_json,
 )
 from tools.mine_characters import _apply_characters_db, _load_existing_characters_db
 
-_HTTP_SESSION = requests.Session()
-
-DEFAULT_USER_AGENT = "shimmie2-tools/1.0 (local board metadata sync)"
 BOORU_SOURCE_SQL_REGEX = r"(danbooru|safebooru\.donmai|gelbooru|yande\.re|konachan|sankaku)"
 
 DANBOORU_POST_RE = re.compile(r"https?://(?:danbooru|safebooru)\.donmai\.us/posts/(\d+)", re.I)
@@ -120,39 +116,7 @@ def _load_cached_danbooru_aliases(
     return artist_aliases, series_aliases, char_aliases
 
 
-def _http_get_json(
-    url: str,
-    params: dict[str, str | int] | None = None,
-    *,
-    headers: dict[str, str] | None = None,
-    delay: float = 0.4,
-    timeout: int = 25,
-) -> object | None:
-    """Issues a polite GET request with TLS keep-alive, returning parsed JSON or None."""
-    if delay > 0:
-        time.sleep(delay)
-    req_headers = {"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"}
-    if headers:
-        req_headers.update(headers)
-
-    for attempt in range(3):
-        try:
-            resp = _HTTP_SESSION.get(url, params=params, headers=req_headers, timeout=timeout)
-            if resp.status_code == 404:
-                return None
-            if resp.status_code in {429, 500, 502, 503, 504} and attempt < 2:
-                time.sleep(max(1.5, delay * (attempt + 2)))
-                continue
-            if resp.status_code >= 400:
-                return None
-            text = resp.text.strip()
-            return json.loads(text) if text else None
-        except (requests.RequestException, json.JSONDecodeError):
-            if attempt < 2:
-                time.sleep(max(1.0, delay * (attempt + 1)))
-                continue
-            return None
-    return None
+_http_get_json = http_get_json
 
 
 def _clean_tag(raw: str) -> str:
@@ -192,26 +156,6 @@ def _parse_booru_source(url: str) -> tuple[str, str] | None:
     return None
 
 
-def _load_existing_artists_db(db_path: Path) -> tuple[dict[str, str], tuple[str, str]]:
-    """Loads existing {alias: canonical} and column names from database/artists.db."""
-    if not db_path.is_file():
-        return {}, ("alias", "canonical")
-    existing: dict[str, str] = {}
-    with sqlite3.connect(db_path) as conn:
-        cols_info = conn.execute("PRAGMA table_info(data)").fetchall()
-        if len(cols_info) >= 2:
-            col_names = (str(cols_info[0][1]), str(cols_info[1][1]))
-        else:
-            return existing, ("alias", "canonical")
-        for row in conn.execute("SELECT * FROM data"):
-            if not row or not row[0] or not str(row[0]).strip():
-                continue
-            a_key = str(row[0]).strip().lower()
-            c_val = str(row[1]).strip().lower() if len(row) >= 2 and row[1] else a_key
-            existing[a_key] = c_val or a_key
-    return existing, col_names
-
-
 def _apply_artists_db(
     db_path: Path,
     col_names: tuple[str, str],
@@ -221,7 +165,7 @@ def _apply_artists_db(
     if not inserts:
         return 0
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    c0, c1 = _quote_ident(col_names[0]), _quote_ident(col_names[1])
+    c0, c1 = quote_ident(col_names[0]), quote_ident(col_names[1])
     with sqlite3.connect(db_path) as conn:
         conn.execute(f"CREATE TABLE IF NOT EXISTS data ({c0} TEXT, {c1} TEXT)")
         conn.executemany(f"INSERT INTO data ({c0}, {c1}) VALUES (?, ?)", inserts)
@@ -552,7 +496,7 @@ def _run_stage_a_validate_tags(
     _, known_general, copyright_series, _ = load_tag_groups_metadata()
     rating_map = load_rating_weights(require_file=False)
     existing_chars, char_cols = _load_existing_characters_db(CDB_PATH)
-    existing_artists, artist_cols = _load_existing_artists_db(ADB_PATH)
+    existing_artists, artist_cols = load_existing_artists_db(ADB_PATH)
     existing_tagmap = load_tagmap(TAGMAP_DB_PATH, min_confidence=0.0)
 
     series_set: set[str] = {"original"}
@@ -1257,7 +1201,7 @@ def _run_stage_b_hydrate_posts(
         return 0
 
     existing_chars, char_cols = _load_existing_characters_db(CDB_PATH)
-    existing_artists, artist_cols = _load_existing_artists_db(ADB_PATH)
+    existing_artists, artist_cols = load_existing_artists_db(ADB_PATH)
     existing_tagmap = load_tagmap(TAGMAP_DB_PATH, min_confidence=0.0)
     _, known_general, copyright_series, _ = load_tag_groups_metadata()
     rating_map = load_rating_weights(require_file=False)
@@ -1397,7 +1341,7 @@ def _run_stage_b_hydrate_posts(
                     }
 
             # 4. Harvest new artists, character->series pairs, series rules, and commit this chunk
-            post_upserts: list[tuple[str, str, str, str, str, str, str, str]] = []
+            post_upserts: list[tuple[str, str | None, str, str, str, str, str, str]] = []
             hydration_log: list[tuple[str, str, str, str]] = []
             new_artists: dict[str, str] = {}
             new_char_series: dict[str, set[str]] = defaultdict(set)
@@ -1444,7 +1388,7 @@ def _run_stage_b_hydrate_posts(
                 post_upserts.append(
                     (
                         md5,
-                        "",
+                        None,
                         str(post_obj.get("rating") or "?"),
                         best_src,
                         ",".join(gen_list) or "tagme",
@@ -1566,268 +1510,6 @@ def _run_stage_b_hydrate_posts(
         f"{total_upd_chars:,} updated char(s), +{total_series_rules:,} series rule(s))."
     )
     return total_hydrated
-    print("\n=== Stage B: Post-Level Booru Hydration (into posts_cache.db) ===")
-    candidates = _select_posts_for_hydration(
-        pg_conn, cache_conn, post_limit=post_limit, refresh=refresh
-    )
-    print(f"[INFO] Selected {len(candidates):,} booru post(s) for hydration.")
-    if not candidates:
-        return 0
-
-    existing_chars, char_cols = _load_existing_characters_db(CDB_PATH)
-    existing_artists, artist_cols = _load_existing_artists_db(ADB_PATH)
-    existing_tagmap = load_tagmap(TAGMAP_DB_PATH, min_confidence=0.0)
-    _, known_general, copyright_series, _ = load_tag_groups_metadata()
-    rating_map = load_rating_weights(require_file=False)
-
-    series_set: set[str] = {"original"}
-    for s in copyright_series:
-        series_set.add(TagCurationContext._clean_series_name(s))
-    for s_vals in existing_chars.values():
-        series_set.update(s_vals)
-
-    hydrated: dict[str, dict[str, object]] = {}
-
-    # 1. Batch Danbooru MD5 lookup first (50 posts per call)
-    if "danbooru" in sources:
-        dan_hits = _fetch_danbooru_posts_batch(
-            [h for _, h, _ in candidates], auth_header=auth_header, delay=delay
-        )
-        hydrated.update(dan_hits)
-
-    # 2. Fallback per-post lookup by parsed source URL (or Gelbooru MD5)
-    remaining = [row for row in candidates if row[1] not in hydrated]
-    gel_flat_posts: dict[str, dict[str, object]] = {}
-
-    if remaining:
-        with tqdm.tqdm(
-            total=len(remaining), desc="Hydrating non-Danbooru posts", unit="post"
-        ) as pbar:
-            for _, md5, src_url in remaining:
-                parsed = _parse_booru_source(src_url)
-                hit: dict[str, object] | None = None
-
-                if parsed:
-                    b_name, pid = parsed
-                    if b_name == "danbooru" and "danbooru" in sources:
-                        hit = _fetch_danbooru_post_by_id(pid, auth_header=auth_header, delay=delay)
-                    elif b_name == "gelbooru" and "gelbooru" in sources:
-                        hit = _fetch_gelbooru_post(
-                            md5, pid, user_id=gel_user_id, api_key=gel_api_key, delay=delay
-                        )
-                    elif b_name in {"yandere", "konachan"} and b_name in sources:
-                        hit = _fetch_moebooru_post(b_name, md5, pid, delay=delay)
-                    elif b_name == "sankaku" and "sankaku" in sources:
-                        hit = _fetch_sankaku_post(md5, pid, token=sankaku_token, delay=delay)
-
-                if hit is None and "gelbooru" in sources and gel_user_id and gel_api_key:
-                    hit = _fetch_gelbooru_post(
-                        md5, None, user_id=gel_user_id, api_key=gel_api_key, delay=delay
-                    )
-
-                if hit is not None:
-                    if "flat_tags" in hit:
-                        gel_flat_posts[md5] = hit
-                    else:
-                        hydrated[md5] = hit
-                pbar.update(1)
-
-    # 3. Resolve flat Gelbooru post tags in batches via Gelbooru tag API
-    if gel_flat_posts:
-        unknown_gel_tags: set[str] = set()
-        for post_obj in gel_flat_posts.values():
-            for t in post_obj["flat_tags"]:  # type: ignore[union-attr]
-                if (
-                    t not in known_general
-                    and t not in rating_map
-                    and t not in existing_artists
-                    and t not in existing_chars
-                    and TagCurationContext._clean_series_name(t) not in series_set
-                ):
-                    unknown_gel_tags.add(t)
-
-        gel_cat_map = _lookup_gelbooru_tags_batch(
-            sorted(unknown_gel_tags),
-            cache_conn,
-            user_id=gel_user_id,
-            api_key=gel_api_key,
-            delay=delay,
-            refresh=refresh,
-        )
-
-        for md5, post_obj in gel_flat_posts.items():
-            buckets: dict[str, list[str]] = {
-                "general": [],
-                "character": [],
-                "artist": [],
-                "series": [],
-            }
-            for t in post_obj["flat_tags"]:  # type: ignore[union-attr]
-                if t in existing_artists:
-                    buckets["artist"].append(existing_artists[t])
-                elif t in existing_chars:
-                    buckets["character"].append(t)
-                elif TagCurationContext._clean_series_name(t) in series_set:
-                    buckets["series"].append(TagCurationContext._clean_series_name(t))
-                elif t in gel_cat_map and gel_cat_map[t][0] == CAT_ARTIST:
-                    buckets["artist"].append(t)
-                elif t in gel_cat_map and gel_cat_map[t][0] == CAT_CHARACTER:
-                    buckets["character"].append(t)
-                elif t in gel_cat_map and gel_cat_map[t][0] == CAT_COPYRIGHT:
-                    buckets["series"].append(TagCurationContext._clean_series_name(t))
-                else:
-                    buckets["general"].append(t)
-
-            hydrated[md5] = {
-                "booru": "gelbooru",
-                "post_id": post_obj["post_id"],
-                "rating": post_obj["rating"],
-                "source": post_obj["source"],
-                **{k: sorted(set(v)) for k, v in buckets.items()},
-            }
-
-    # 4. Harvest new artists, character->series pairs, series rules, and prepare posts_cache.db upserts
-    post_upserts: list[tuple[str, str, str, str, str, str, str, str]] = []
-    hydration_log: list[tuple[str, str, str, str]] = []
-    new_artists: dict[str, str] = {}
-    new_char_series: dict[str, set[str]] = defaultdict(set)
-    new_series_rules: dict[str, str] = {}
-
-    for iid, md5, cur_src in candidates:
-        post_obj = hydrated.get(md5)
-        if not post_obj:
-            hydration_log.append((md5, "none", "", "not_found"))
-            continue
-
-        booru_name = str(post_obj["booru"])
-        pid = str(post_obj.get("post_id") or "")
-        arts = [existing_artists.get(a, a) for a in post_obj["artist"]]  # type: ignore[union-attr]
-        chars = []
-        for c in post_obj["character"]:  # type: ignore[union-attr]
-            m_c = existing_tagmap.get(f"character:{c}")
-            chars.append(
-                m_c.split(":", 1)[1]
-                if m_c and m_c.startswith("character:") and " " not in m_c
-                else c
-            )
-        series_list = []
-        for s in post_obj["series"]:  # type: ignore[union-attr]
-            clean_s = TagCurationContext._clean_series_name(s)
-            m_s = existing_tagmap.get(f"series:{clean_s}")
-            if m_s and m_s.startswith("series:") and " " not in m_s:
-                series_list.append(m_s.split(":", 1)[1])
-            elif clean_s:
-                series_list.append(clean_s)
-
-        arts = sorted({a for a in arts if a and a != "tagme"})
-        chars = sorted({c for c in chars if c and c != "tagme"})
-        series_list = sorted({s for s in series_list if s and s != "tagme"})
-        gen_list = sorted({g for g in post_obj["general"] if g and g != "tagme"})  # type: ignore[union-attr]
-
-        raw_src = str(post_obj.get("source") or "").strip()
-        best_src = raw_src
-        if cur_src and (not best_src or get_source_score(cur_src) < get_source_score(best_src)):
-            best_src = cur_src
-
-        post_upserts.append(
-            (
-                md5,
-                "",
-                str(post_obj.get("rating") or "?"),
-                best_src,
-                ",".join(gen_list) or "tagme",
-                ",".join(chars),
-                ",".join(arts),
-                ",".join(series_list),
-            )
-        )
-        hydration_log.append((md5, booru_name, pid, "hydrated"))
-        review_rows.append(
-            (
-                "posts_cache.db",
-                f"post:{iid} ({md5[:8]})",
-                f"artist={','.join(arts)} | char={','.join(chars)} | series={','.join(series_list)}",
-                f"{booru_name}_post",
-                "stage_b",
-                1,
-                0,
-            )
-        )
-
-        for a in arts:
-            if a not in existing_artists and a not in known_general and a not in rating_map:
-                new_artists[a] = a
-        for s in series_list:
-            if s not in series_set and s not in existing_tagmap and s not in known_general:
-                new_series_rules[s] = f"series:{s}"
-        non_orig_series = [s for s in series_list if s != "original"]
-        for c in chars:
-            if c in known_general or c in rating_map:
-                continue
-            if len(non_orig_series) == 1:
-                new_char_series[c].add(non_orig_series[0])
-            else:
-                inferred = _infer_series_from_parenthetical(c, series_set | set(series_list))
-                if inferred:
-                    new_char_series[c].add(inferred)
-                elif c not in existing_chars:
-                    new_char_series.setdefault(c, set())
-
-    artist_inserts = sorted(new_artists.items())
-    char_inserts: list[tuple[str, str]] = []
-    char_updates: list[tuple[str, str]] = []
-    for c_name, s_set in sorted(new_char_series.items()):
-        if c_name not in existing_chars:
-            char_inserts.append((c_name, ",".join(sorted(s_set))))
-        else:
-            cur_s = existing_chars[c_name]
-            if s_set - cur_s and (not cur_s or overwrite):
-                char_updates.append((c_name, ",".join(sorted(cur_s | s_set))))
-    tagmap_entries = [(k, v, 1.0, 0) for k, v in sorted(new_series_rules.items())]
-
-    print(
-        f"  -> Stage B hydrated {len(post_upserts):,}/{len(candidates):,} post(s) "
-        f"(harvested +{len(artist_inserts):,} artist(s), +{len(char_inserts):,} new/"
-        f"{len(char_updates):,} updated char(s), +{len(tagmap_entries):,} series rule(s))."
-    )
-
-    if not dry_run:
-        if post_upserts:
-            init_posts_cache(CACHE_PATH)
-            with sqlite3.connect(CACHE_PATH) as pconn:
-                pconn.executemany(
-                    """
-                    INSERT INTO posts (
-                        md5, pixel_hash, rating, source, general, character, artist, series
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(md5) DO UPDATE SET
-                        rating = CASE WHEN excluded.rating != '?' THEN excluded.rating ELSE posts.rating END,
-                        source = CASE WHEN excluded.source != '' THEN excluded.source ELSE posts.source END,
-                        general = CASE WHEN excluded.general NOT IN ('', 'tagme') THEN excluded.general ELSE posts.general END,
-                        character = CASE WHEN excluded.character != '' THEN excluded.character ELSE posts.character END,
-                        artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE posts.artist END,
-                        series = CASE WHEN excluded.series != '' THEN excluded.series ELSE posts.series END
-                    """,
-                    post_upserts,
-                )
-                pconn.commit()
-        if hydration_log:
-            cache_conn.executemany(
-                """
-                INSERT OR REPLACE INTO booru_post_hydrations (md5, source, post_id, status)
-                VALUES (?, ?, ?, ?)
-                """,
-                hydration_log,
-            )
-            cache_conn.commit()
-        if artist_inserts:
-            _apply_artists_db(ADB_PATH, artist_cols, artist_inserts)
-        if char_inserts or char_updates:
-            _apply_characters_db(CDB_PATH, char_cols, char_inserts, char_updates)
-        if tagmap_entries:
-            save_tagmap_entries(tagmap_entries, TAGMAP_DB_PATH)
-
-    return len(post_upserts)
 
 
 def run_sync_booru(args) -> None:

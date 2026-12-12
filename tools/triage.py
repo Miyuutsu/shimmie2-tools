@@ -17,7 +17,7 @@ import open_clip
 import psycopg2
 import torch
 import tqdm
-from PIL import Image
+from PIL import Image, ImageFilter
 from torch.nn import functional as F
 
 from functions.ai_tagger import (
@@ -34,7 +34,7 @@ from functions.common import (
     STAGING_STATE_DB_PATH,
     VIDEO_EXTS,
     abs_no_follow,
-    extract_or_compute_md5,
+    compute_md5,
     is_xattr_write_enabled,
     read_xattr_dhash,
     read_xattr_media_meta,
@@ -259,14 +259,35 @@ def _compute_dhash_and_size(file_path: Path) -> tuple[Path, int, int, int | None
     return file_path, w, h, dhash
 
 
+def _load_verify_rgb_array(image_path: Path) -> np.ndarray | None:
+    """Loads an image as a lightly smoothed 128x128 interior RGB float32 array for downscale verification."""
+    try:
+        with Image.open(image_path) as im:
+            if im.mode in ("RGBA", "LA") or "transparency" in im.info:
+                rgba = im.convert("RGBA")
+                canvas = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                canvas.alpha_composite(rgba)
+                rgb = canvas.convert("RGB")
+            else:
+                rgb = im.convert("RGB")
+            resized = rgb.resize((136, 136), Image.Resampling.BILINEAR)
+            smoothed = resized.filter(ImageFilter.GaussianBlur(radius=0.8))
+            cropped = smoothed.crop((4, 4, 132, 132))
+            return np.asarray(cropped, dtype=np.float32)
+    except Exception:
+        return None
+
+
 def _find_downscaled_duplicates(
     image_paths: list[Path],
     threads: int,
-    max_hamming: int = 4,
+    max_hamming: int = 1,
     min_area_ratio: float = 1.25,
     max_ratio_diff: float = 0.025,
+    max_mae: float = 1.5,
+    max_block_diff: float = 2.0,
 ) -> dict[Path, tuple[tuple[int, int], Path, tuple[int, int], int]]:
-    """Finds verified downscaled copies within each parent directory.
+    """Finds RGB-verified downscaled copies within each parent directory.
 
     Returns {small_path: ((sw, sh), large_path, (lw, lh), hamming_dist)}.
     """
@@ -285,10 +306,10 @@ def _find_downscaled_duplicates(
 
     by_dir: dict[Path, list[tuple[Path, int, int, int, float]]] = defaultdict(list)
     for path, w, h, dhash in results:
-        if dhash is not None and w > 0 and h > 0:
+        if dhash is not None and w > 0 and h > 0 and 4 <= dhash.bit_count() <= 60:
             by_dir[path.parent].append((path, w, h, dhash, w / h))
 
-    downscales: dict[Path, tuple[tuple[int, int], Path, tuple[int, int], int]] = {}
+    candidates: dict[Path, tuple[tuple[int, int], Path, tuple[int, int], int]] = {}
 
     for entries in by_dir.values():
         if len(entries) < 2:
@@ -310,33 +331,95 @@ def _find_downscaled_duplicates(
 
                 area_j = w_j * h_j
                 if area_j >= area_i * min_area_ratio:
-                    prev = downscales.get(p_i)
+                    prev = candidates.get(p_i)
                     if prev is None or area_j > (prev[2][0] * prev[2][1]):
-                        downscales[p_i] = ((w_i, h_i), p_j, (w_j, h_j), dist)
+                        candidates[p_i] = ((w_i, h_i), p_j, (w_j, h_j), dist)
                 elif area_i >= area_j * min_area_ratio:
-                    prev = downscales.get(p_j)
+                    prev = candidates.get(p_j)
                     if prev is None or area_i > (prev[2][0] * prev[2][1]):
-                        downscales[p_j] = ((w_j, h_j), p_i, (w_i, h_i), dist)
+                        candidates[p_j] = ((w_j, h_j), p_i, (w_i, h_i), dist)
 
-    return downscales
+    if not candidates:
+        return {}
+
+    # RGB pixel verification grouped by master (matching dedup-db precision)
+    by_master: dict[Path, list[Path]] = defaultdict(list)
+    for small_p, (_, master_p, _, _) in candidates.items():
+        by_master[master_p].append(small_p)
+
+    master_order = sort_paths_by_disk_order(by_master.keys())
+    master_tasks = [(m_p, by_master[m_p]) for m_p in master_order]
+
+    def _verify_group(item: tuple[Path, list[Path]]) -> list[tuple[Path, bool]]:
+        master_p, small_paths = item
+        m_arr = _load_verify_rgb_array(master_p)
+        if m_arr is None:
+            return [(sp, False) for sp in small_paths]
+        out: list[tuple[Path, bool]] = []
+        for sp in small_paths:
+            s_arr = _load_verify_rgb_array(sp)
+            if s_arr is None:
+                out.append((sp, False))
+                continue
+            abs_diff = np.abs(s_arr - m_arr)
+            global_mae = float(abs_diff.mean())
+            worst_block = float(abs_diff.reshape(16, 8, 16, 8, 3).mean(axis=(1, 3, 4)).max())
+            out.append((sp, global_mae <= max_mae and worst_block <= max_block_diff))
+        return out
+
+    verified: dict[Path, tuple[tuple[int, int], Path, tuple[int, int], int]] = {}
+    with (
+        ThreadPoolExecutor(max_workers=threads) as pool,
+        tqdm.tqdm(total=len(candidates), desc="Verifying RGB downscales", leave=False) as pbar,
+    ):
+        for group_res in pool.map(_verify_group, master_tasks):
+            for sp, passed in group_res:
+                if passed:
+                    verified[sp] = candidates[sp]
+            pbar.update(len(group_res))
+
+    return verified
+
+
+def _scan_dir_media_no_deref(
+    base_dir: Path,
+    allowed_exts: set[str],
+    fluff_dir: Path,
+    comic_dir: Path,
+) -> list[Path]:
+    """Recursively lists media files via os.scandir without dereferencing symlinks."""
+    res_fluff = fluff_dir.resolve()
+    res_comic = comic_dir.resolve()
+    found: list[Path] = []
+    stack = [base_dir]
+
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name == "thumbnails":
+                            continue
+                        p = Path(entry.path)
+                        p_abs = abs_no_follow(p)
+                        if p_abs.is_relative_to(res_fluff) or p_abs.is_relative_to(res_comic):
+                            continue
+                        stack.append(p)
+                        continue
+                    if not (entry.is_symlink() or entry.is_file(follow_symlinks=False)):
+                        continue
+                    if os.path.splitext(entry.name)[1].lower() in allowed_exts:
+                        found.append(Path(entry.path))
+        except OSError:
+            continue
+    return found
 
 
 def _run_mine_reso_fluff(base_dir: Path, fluff_dir: Path, comic_dir: Path, threads: int) -> None:
     """Read-only scan that reports downscaled duplicate resolutions and longest-side caps."""
-    res_fluff = fluff_dir.resolve()
-    res_comic = comic_dir.resolve()
-    all_images: list[Path] = []
-    for f in base_dir.rglob("*"):
-        if "thumbnails" in f.parts or f.suffix.lower() not in IMAGE_EXTS:
-            continue
-        f_abs = abs_no_follow(f)
-        if f_abs.is_relative_to(res_fluff) or f_abs.is_relative_to(res_comic):
-            continue
-        if not f.is_file():
-            continue
-        all_images.append(f)
-
-    all_images = sort_paths_by_disk_order(all_images)
+    raw_images = _scan_dir_media_no_deref(base_dir, IMAGE_EXTS, fluff_dir, comic_dir)
+    all_images = [f for f in sort_paths_by_disk_order(raw_images) if f.is_file()]
 
     if not all_images:
         print("[!] No images found to mine.")
@@ -437,8 +520,17 @@ class CachedTriageData:
 
 def _parse_triage_sidecar(media_path: Path) -> CachedTriageData | None:
     """Parses cached SigLIP and EVA02 scores from an existing '# Verdict:' .txt sidecar."""
-    txt_path = media_path.with_suffix(".txt")
-    if not txt_path.is_file() or not _is_triage_sidecar(txt_path):
+    full_txt = media_path.with_name(f"{media_path.name}.txt")
+    stem_txt = media_path.with_suffix(".txt")
+    if full_txt.is_file() and _is_triage_sidecar(full_txt):
+        txt_path = full_txt
+    elif (
+        not _has_same_stem_media_sibling(media_path)
+        and stem_txt.is_file()
+        and _is_triage_sidecar(stem_txt)
+    ):
+        txt_path = stem_txt
+    else:
         return None
 
     data = CachedTriageData()
@@ -598,35 +690,32 @@ def _collect_candidate_files(
     comic_dir: Path,
     include_triage_sidecars: bool = False,
 ) -> list[Path]:
-    """Finds valid media files missing a non-triage .txt sidecar (optionally including '# Verdict:' files)."""
+    """Finds valid media files missing a non-triage .txt sidecar (sorts before target stat)."""
     if not target_dir or not target_dir.is_dir():
         return []
 
-    res_fluff = fluff_dir.resolve()
-    res_comic = comic_dir.resolve()
+    raw_media = _scan_dir_media_no_deref(target_dir, allowed_exts, fluff_dir, comic_dir)
+    stem_counts = Counter(f.with_suffix("") for f in raw_media)
     candidates: list[Path] = []
 
-    for f in target_dir.rglob("*"):
-        if "thumbnails" in f.parts or f.suffix.lower() not in allowed_exts:
-            continue
-        f_abs = abs_no_follow(f)
-        if f_abs.is_relative_to(res_fluff) or f_abs.is_relative_to(res_comic):
-            continue
-
-        stem_txt = f.with_suffix(".txt")
+    for f in raw_media:
+        has_sibling = stem_counts[f.with_suffix("")] > 1
         full_txt = f.with_name(f"{f.name}.txt")
-        if stem_txt.exists():
-            if not (include_triage_sidecars and _is_triage_sidecar(stem_txt)):
-                continue
-        elif full_txt.exists():
-            continue
+        stem_txt = f.with_suffix(".txt")
 
-        if not f.is_file():
+        if full_txt.exists():
+            if not (include_triage_sidecars and _is_triage_sidecar(full_txt)):
+                continue
+        elif (
+            not has_sibling
+            and stem_txt.exists()
+            and not (include_triage_sidecars and _is_triage_sidecar(stem_txt))
+        ):
             continue
 
         candidates.append(f)
 
-    return sort_paths_by_disk_order(candidates)
+    return [f for f in sort_paths_by_disk_order(candidates) if f.is_file()]
 
 
 def _get_cached_tagged_hashes(
@@ -1483,7 +1572,12 @@ def _classify_stage3b_verdict(
     )
 
 
-def _write_unified_sidecar(target_media_path: Path, verdict: TriageVerdict) -> None:
+def _write_unified_sidecar(
+    target_media_path: Path,
+    verdict: TriageVerdict,
+    *,
+    use_full_name: bool = False,
+) -> None:
     """Writes the unified sidecar with commented diagnostic headers and the clean import tag line."""
     lines: list[str] = [
         f"# Verdict: {verdict.category} | {verdict.stage} | {verdict.reason}",
@@ -1503,7 +1597,11 @@ def _write_unified_sidecar(target_media_path: Path, verdict: TriageVerdict) -> N
     if verdict.import_tags:
         lines.append(", ".join(verdict.import_tags))
 
-    sidecar_path = target_media_path.with_suffix(".txt")
+    sidecar_path = (
+        target_media_path.with_name(f"{target_media_path.name}.txt")
+        if use_full_name
+        else target_media_path.with_suffix(".txt")
+    )
     sidecar_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -1562,25 +1660,27 @@ def _route_file_and_sidecar(
     if not src_path.exists():
         return
 
+    has_src_sibling = _has_same_stem_media_sibling(src_path)
     if verdict.category == "KEEP":
-        _write_unified_sidecar(src_path, verdict)
+        _write_unified_sidecar(src_path, verdict, use_full_name=has_src_sibling)
         return
 
     dest_root = comic_dir if verdict.category == "COMIC" else fluff_dir
     rel_path = _safe_rel_path(src_path, base_dir)
     dst_path = dest_root / rel_path
     dst_path.parent.mkdir(parents=True, exist_ok=True)
+    use_full_name = has_src_sibling or _has_same_stem_media_sibling(dst_path)
     shutil.move(str(src_path), str(dst_path))
 
+    old_full_sidecar = src_path.with_name(f"{src_path.name}.txt")
+    if old_full_sidecar.is_file() and _is_triage_sidecar(old_full_sidecar):
+        old_full_sidecar.unlink()
+
     old_sidecar = src_path.with_suffix(".txt")
-    if (
-        old_sidecar.is_file()
-        and _is_triage_sidecar(old_sidecar)
-        and not _has_same_stem_media_sibling(src_path)
-    ):
+    if old_sidecar.is_file() and _is_triage_sidecar(old_sidecar) and not has_src_sibling:
         old_sidecar.unlink()
 
-    _write_unified_sidecar(dst_path, verdict)
+    _write_unified_sidecar(dst_path, verdict, use_full_name=use_full_name)
 
 
 def _write_triage_log(
@@ -1802,9 +1902,9 @@ def run_triage(args) -> None:
             with ThreadPoolExecutor(max_workers=args.threads) as pool:
                 md5_list = list(
                     tqdm.tqdm(
-                        pool.map(extract_or_compute_md5, candidates),
+                        pool.map(compute_md5, candidates),
                         total=len(candidates),
-                        desc="Extracting MD5s",
+                        desc="Computing MD5s",
                         leave=False,
                     )
                 )

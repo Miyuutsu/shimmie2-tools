@@ -10,7 +10,7 @@ from pathlib import Path
 import psycopg2
 import tqdm
 
-from functions.common import VIDEO_EXTS
+from functions.common import VIDEO_EXTS, sanitize_path_component
 from functions.db_cache import get_shimmie_db_credentials, load_char_and_artist_maps
 from tools.triage_db import _parse_tag_csv
 
@@ -331,7 +331,9 @@ def run_export_posts(args) -> None:
 
         safe_ext = ext or "bin"
         if layout == "by-artist":
-            artist_dir = artist_by_id.get(img_id, "unknown_artist").replace("/", "_")
+            artist_dir = sanitize_path_component(
+                artist_by_id.get(img_id, "unknown_artist"), fallback="unknown_artist"
+            )
             dst_img = out_dir / artist_dir / f"{img_id}_{hsh}.{safe_ext}"
         else:
             dst_img = out_dir / f"{img_id}_{hsh}.{safe_ext}"

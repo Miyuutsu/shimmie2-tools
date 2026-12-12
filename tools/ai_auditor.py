@@ -21,6 +21,7 @@ from functions.db_cache import (
     ensure_tags_in_db,
     get_shimmie_db_credentials,
     recalculate_tag_counts,
+    rollback_if_aborted,
 )
 
 
@@ -247,6 +248,7 @@ def _run_audit_pipeline(
                     print("No new tags to apply for this chunk.")
     finally:
         if affected_tag_ids:
+            rollback_if_aborted(pg_conn)
             print(f"\nRecalculating tag usage counts for {len(affected_tag_ids):,} tagai:* tags...")
             recalculate_tag_counts(pg_cur, affected_tag_ids, prune_orphans=False)
             pg_conn.commit()

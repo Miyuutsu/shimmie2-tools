@@ -355,6 +355,11 @@ def run_sync_pools(args) -> None:
         print(
             f"[!] No matching timeline entries found in timeline_index.db for tag='{tag_filter}'."
         )
+        if getattr(args, "prune_empty", False):
+            with psycopg2.connect(**db_config) as conn, conn.cursor() as cur:
+                _prune_empty_and_report_orphans(cur, dry_run=args.dry_run)
+                if not args.dry_run:
+                    conn.commit()
         return
 
     by_md5: dict[str, tuple[str, str, int, float, int, int]] = {}
@@ -384,6 +389,10 @@ def run_sync_pools(args) -> None:
 
         if not matched_ids:
             print("[!] None of the indexed MD5s exist in Shimmie2 yet.")
+            if getattr(args, "prune_empty", False):
+                _prune_empty_and_report_orphans(cur, dry_run=args.dry_run)
+                if not args.dry_run:
+                    conn.commit()
             return
 
         # 2. Fetch ONLY artist:* tags for matched image IDs

@@ -1,6 +1,7 @@
 """Batch CSV generator, thumbnailer, and direct importer for Shimmie2."""
 
 import csv
+import os
 import warnings
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -17,8 +18,8 @@ from functions.common import (
     VIDEO_EXTS,
     BlacklistConfig,
     abs_no_follow,
+    compute_md5,
     expand_tags_for_blacklist,
-    extract_or_compute_md5,
     load_blacklist,
     read_xattr_media_meta,
     sort_paths_by_disk_order,
@@ -62,43 +63,61 @@ RESOLUTION_TAGS = {
 }
 
 
+def _scan_media_no_deref(root: Path, allowed_exts: set[str]) -> list[Path]:
+    """Recursively collects matching media paths via os.scandir without dereferencing symlinks."""
+    found: list[Path] = []
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name != "thumbnails":
+                            stack.append(Path(entry.path))
+                        continue
+                    if not (entry.is_symlink() or entry.is_file(follow_symlinks=False)):
+                        continue
+                    if os.path.splitext(entry.name)[1].lower() in allowed_exts:
+                        found.append(Path(entry.path))
+        except OSError:
+            continue
+    return found
+
+
 def collect_files(
     image_path: str | Path | None,
     video_path: str | Path | None,
     batch_size: int,
 ) -> tuple[list[Path], list[list[Path]]]:
-    """Finds all valid media files from provided paths, resolves stem duplicates, and chunks them."""
-    files: list[Path] = []
+    """Finds all valid media files in disk order, resolves stem duplicates, and chunks them."""
+    raw_files: list[Path] = []
     img_dir = Path(image_path).resolve() if image_path else None
     vid_dir = Path(video_path).resolve() if video_path else None
 
     # Single-pass scan if --path was used or --images and --videos point to the same directory
     if img_dir and vid_dir and img_dir == vid_dir:
         if img_dir.is_dir():
-            combined_exts = IMAGE_EXTS | VIDEO_EXTS
-            files.extend(
-                f
-                for f in img_dir.rglob("*")
-                if f.is_file() and f.suffix.lower() in combined_exts and f.stat().st_size > 0
-            )
+            raw_files.extend(_scan_media_no_deref(img_dir, IMAGE_EXTS | VIDEO_EXTS))
     else:
         if img_dir and img_dir.is_dir():
-            files.extend(
-                f
-                for f in img_dir.rglob("*")
-                if f.is_file() and f.suffix.lower() in IMAGE_EXTS and f.stat().st_size > 0
-            )
+            raw_files.extend(_scan_media_no_deref(img_dir, IMAGE_EXTS))
         if vid_dir and vid_dir.is_dir():
-            files.extend(
-                f
-                for f in vid_dir.rglob("*")
-                if f.is_file() and f.suffix.lower() in VIDEO_EXTS and f.stat().st_size > 0
-            )
+            raw_files.extend(_scan_media_no_deref(vid_dir, VIDEO_EXTS))
+
+    # Sort by physical target path BEFORE calling stat() so HDD seeks stay sequential
+    ordered_candidates = sort_paths_by_disk_order(raw_files)
+    valid_files: list[Path] = []
+    for f in ordered_candidates:
+        try:
+            if f.is_file() and f.stat().st_size > 0:
+                valid_files.append(f)
+        except OSError:
+            continue
 
     grouped_files: dict[Path, list[Path]] = defaultdict(list)
-    for f in files:
-        if "thumbnails" not in f.parts:
-            grouped_files[f.with_suffix("")].append(f)
+    for f in valid_files:
+        grouped_files[f.with_suffix("")].append(f)
 
     final_files: list[Path] = []
     for stem, group in grouped_files.items():
@@ -117,8 +136,6 @@ def collect_files(
             print(
                 f"[WARNING] Skipping {stem}.* - Ambiguous multiple formats without unique sidecar."
             )
-
-    final_files = sort_paths_by_disk_order(final_files)
 
     batch_size = max(1, batch_size)
     batches = [final_files[i : i + batch_size] for i in range(0, len(final_files), batch_size)]
@@ -447,7 +464,7 @@ def run(args) -> None:
         with ThreadPoolExecutor(max_workers=args.threads) as pool:
             md5_list = list(
                 tqdm.tqdm(
-                    pool.map(extract_or_compute_md5, files),
+                    pool.map(compute_md5, files),
                     total=len(files),
                     desc="Hashing Files",
                     leave=False,

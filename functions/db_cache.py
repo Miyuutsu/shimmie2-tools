@@ -1,17 +1,19 @@
 """Database connections, PostgreSQL queries, SQLite post caching, and tagmap.db management."""
 
+import atexit
 import csv
 import re
 import sqlite3
 import threading
 from collections import defaultdict
 from collections.abc import Iterable
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 import psycopg2
+import psycopg2.extensions
 import psycopg2.extras
 import tqdm
 
@@ -23,7 +25,7 @@ from functions.common import (
     TAG_DB_PATH,
     TAGMAP_DB_PATH,
     VIDEO_EXTS,
-    extract_or_compute_md5,
+    compute_md5,
     read_xattr_pxhash,
     write_xattr_pxhash,
 )
@@ -33,6 +35,7 @@ from functions.source_resolver import is_recognized_prefix
 _thread_local = threading.local()
 _cache_write_lock = threading.Lock()
 _initialized_caches: set[Path] = set()
+_open_cache_conns: set[sqlite3.Connection] = set()
 
 
 @dataclass(slots=True)
@@ -100,7 +103,24 @@ def get_cache_conn(cache_path: Path = CACHE_PATH):
         conn.execute("PRAGMA busy_timeout=5000;")  # 5 second timeout on locked tables
         conn.execute("PRAGMA synchronous=NORMAL;")
         conns[resolved] = conn
+        with _cache_write_lock:
+            _open_cache_conns.add(conn)
     yield conn
+
+
+def close_cache_conns() -> None:
+    """Closes all open thread-local SQLite connections created by get_cache_conn()."""
+    with _cache_write_lock:
+        conns = list(_open_cache_conns)
+        _open_cache_conns.clear()
+    for conn in conns:
+        with suppress(sqlite3.Error):
+            conn.close()
+    if hasattr(_thread_local, "conns"):
+        _thread_local.conns.clear()
+
+
+atexit.register(close_cache_conns)
 
 
 def row_to_post_dict(row: tuple) -> dict[str, str | list[str]]:
@@ -199,7 +219,7 @@ def save_post_to_cache(
         parsed[3],
     )
 
-    with get_cache_conn(cache_path) as conn:
+    with get_cache_conn(cache_path) as conn, _cache_write_lock:
         cur = conn.cursor()
         cur.execute(
             "SELECT rating, source, general, character, artist, series FROM posts WHERE md5 = ?",
@@ -207,16 +227,15 @@ def save_post_to_cache(
         )
         existing = cur.fetchone()
         if existing is None or existing != new_data:
-            with _cache_write_lock:
-                cur.execute(
-                    """
-                    INSERT OR REPLACE INTO posts
-                    (md5, pixel_hash, rating, source, general, character, artist, series)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (res_data.md5, res_data.px_hash, *new_data),
-                )
-                conn.commit()
+            cur.execute(
+                """
+                INSERT OR REPLACE INTO posts
+                (md5, pixel_hash, rating, source, general, character, artist, series)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (res_data.md5, res_data.px_hash, *new_data),
+            )
+            conn.commit()
 
 
 def save_posts_batch_to_cache(
@@ -300,7 +319,7 @@ def resolve_post(
     precomputed_md5: str | None = None,
 ) -> ResolutionData:
     """Resolves post metadata from posts_cache.db by MD5 or Danbooru pixel hash."""
-    md5 = (precomputed_md5 or extract_or_compute_md5(image)).lower()
+    md5 = (precomputed_md5 or compute_md5(image)).lower()
     is_video = image.suffix.lower() in VIDEO_EXTS
     post: dict[str, str | list[str]] | None = None
     px_hash: str | None = None
@@ -542,6 +561,48 @@ def load_rating_weights(require_file: bool = False) -> dict[str, int]:
             if len(row) >= 2 and row[0] and row[0].strip():
                 rating_map[row[0].strip().lower()] = int(row[1])
     return rating_map
+
+
+def quote_ident(name: str) -> str:
+    """Safely double-quotes a SQLite identifier."""
+    return '"' + name.replace('"', '""') + '"'
+
+
+def load_existing_artists_db(db_path: Path = ADB_PATH) -> tuple[dict[str, str], tuple[str, str]]:
+    """Loads existing raw -> canonical mappings and column names from database/artists.db."""
+    if not db_path.is_file():
+        return {}, ("artist", "artist_fixed")
+
+    existing: dict[str, str] = {}
+    with sqlite3.connect(db_path) as conn:
+        cols_info = conn.execute("PRAGMA table_info(data)").fetchall()
+        if len(cols_info) >= 2:
+            col_names = (str(cols_info[0][1]), str(cols_info[1][1]))
+        else:
+            return existing, ("artist", "artist_fixed")
+
+        for row in conn.execute("SELECT * FROM data"):
+            if not row or not row[0] or not str(row[0]).strip():
+                continue
+            raw = str(row[0]).strip().lower()
+            fixed = (
+                str(row[1]).strip().lower()
+                if len(row) >= 2 and row[1] and str(row[1]).strip()
+                else raw
+            )
+            existing[raw] = fixed
+
+    return existing, col_names
+
+
+def rollback_if_aborted(pg_conn) -> bool:
+    """Rolls back an aborted PostgreSQL transaction so finally: cleanup never masks the root error."""
+    if pg_conn is None or pg_conn.closed:
+        return False
+    if pg_conn.info.transaction_status == psycopg2.extensions.TRANSACTION_STATUS_INERROR:
+        pg_conn.rollback()
+        return True
+    return False
 
 
 def load_mappings() -> Mappings:

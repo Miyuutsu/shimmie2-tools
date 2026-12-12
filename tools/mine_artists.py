@@ -7,9 +7,6 @@ import os
 import re
 import sqlite3
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,16 +14,23 @@ from typing import Any
 
 import orjson
 import psycopg2
+import requests
 import tqdm
 
 from functions.common import ADB_PATH, DB_DIR, resolve_log_path
-from functions.db_cache import get_shimmie_db_credentials
+from functions.db_cache import (
+    get_shimmie_db_credentials,
+    load_existing_artists_db,
+    quote_ident,
+)
 from functions.tags_curation import load_tag_groups_metadata
 from tools.triage import TRUSTED_BOORU_TAGS
 
 DANBOORU_CACHE_DB_PATH = DB_DIR / "danbooru_wiki_cache.db"
 DANBOORU_BASE_URL = "https://danbooru.donmai.us"
-USER_AGENT = "shimmie2-tools/0.5 (artist-alias-miner)"
+USER_AGENT = "shimmie2-tools/1.0 (local board metadata sync)"
+_HTTP_SESSION = requests.Session()
+_quote_ident = quote_ident
 
 AUTHORITATIVE_BOORU_TAGS = (
     "booru:danbooru",
@@ -131,35 +135,45 @@ def _extract_creator_key(url: str) -> str | None:
     return None
 
 
-def _quote_ident(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
+def http_get_json(
+    url: str,
+    params: dict[str, str | int] | None = None,
+    *,
+    headers: dict[str, str] | None = None,
+    delay: float = 0.4,
+    timeout: int = 25,
+    retries: int = 3,
+    raise_on_error: bool = False,
+) -> Any:
+    """Issues a polite GET request using a shared TLS keep-alive session."""
+    if delay > 0:
+        time.sleep(delay)
+    req_headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
 
-
-def _load_existing_artists_db(db_path: Path) -> tuple[dict[str, str], tuple[str, str]]:
-    """Loads existing raw -> canonical mappings and column names from artists.db."""
-    if not db_path.is_file():
-        return {}, ("artist", "artist_fixed")
-
-    existing: dict[str, str] = {}
-    with sqlite3.connect(db_path) as conn:
-        cols_info = conn.execute("PRAGMA table_info(data)").fetchall()
-        if len(cols_info) >= 2:
-            col_names = (str(cols_info[0][1]), str(cols_info[1][1]))
-        else:
-            return existing, ("artist", "artist_fixed")
-
-        for row in conn.execute("SELECT * FROM data"):
-            if not row or not row[0] or not str(row[0]).strip():
+    for attempt in range(retries):
+        try:
+            resp = _HTTP_SESSION.get(url, params=params, headers=req_headers, timeout=timeout)
+            if resp.status_code == 404:
+                return None
+            if resp.status_code in {429, 500, 502, 503, 504} and attempt < retries - 1:
+                time.sleep(max(1.5, (2**attempt) * max(delay, 1.0)))
                 continue
-            raw = str(row[0]).strip().lower()
-            fixed = (
-                str(row[1]).strip().lower()
-                if len(row) >= 2 and row[1] and str(row[1]).strip()
-                else raw
-            )
-            existing[raw] = fixed
-
-    return existing, col_names
+            if resp.status_code >= 400:
+                if raise_on_error:
+                    resp.raise_for_status()
+                return None
+            raw = resp.content.strip()
+            return orjson.loads(raw) if raw else None
+        except (requests.RequestException, orjson.JSONDecodeError):
+            if attempt < retries - 1:
+                time.sleep(max(1.0, (2**attempt) * max(delay, 1.0)))
+                continue
+            if raise_on_error:
+                raise
+            return None
+    return None
 
 
 def _fetch_artist_stats(cur) -> tuple[dict[str, int], dict[str, int], set[int]]:
@@ -703,35 +717,17 @@ def _danbooru_get_json(
     auth_header: str | None = None,
     delay: float = 0.35,
 ) -> Any:
-    """Performs a polite rate-limited GET against Danbooru's JSON API with 429/5xx retry backoff."""
-    query = urllib.parse.urlencode(params)
-    url = f"{DANBOORU_BASE_URL}{endpoint}?{query}"
-    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
-    if auth_header:
-        headers["Authorization"] = auth_header
-
-    for attempt in range(4):
-        req = urllib.request.Request(url, headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                raw = resp.read()
-            if delay > 0:
-                time.sleep(delay)
-            return orjson.loads(raw)
-        except urllib.error.HTTPError as e:
-            if e.code in {429, 500, 502, 503, 504} and attempt < 3:
-                wait = (2**attempt) * 2.0
-                time.sleep(wait)
-                continue
-            if e.code == 404:
-                return []
-            raise
-        except urllib.error.URLError:
-            if attempt < 3:
-                time.sleep((2**attempt) * 2.0)
-                continue
-            raise
-    return []
+    """Performs a polite rate-limited GET against Danbooru's JSON API with TLS keep-alive."""
+    headers = {"Authorization": auth_header} if auth_header else None
+    data = http_get_json(
+        f"{DANBOORU_BASE_URL}{endpoint}",
+        params=params or None,
+        headers=headers,
+        delay=delay,
+        retries=4,
+        raise_on_error=True,
+    )
+    return [] if data is None else data
 
 
 def _build_danbooru_auth(args) -> str | None:
@@ -1236,7 +1232,7 @@ def run_mine_artists(args) -> None:
         return
 
     _, known_general, _, _ = load_tag_groups_metadata()
-    existing_map, col_names = _load_existing_artists_db(ADB_PATH)
+    existing_map, col_names = load_existing_artists_db(ADB_PATH)
     canonical_targets = set(existing_map.values())
     print(f"[INFO] Loaded {len(existing_map):,} existing entries from {ADB_PATH}.")
 

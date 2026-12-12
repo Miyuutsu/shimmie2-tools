@@ -99,14 +99,13 @@ def calculate_rating(
     if calc_rating is None or (calc_rating == "?" and fallback_rating != "?"):
         return fallback_rating
     if real_tag_count >= 10:
-        return "s" if calc_rating == "g" else calc_rating
+        return calc_rating
 
-    final_rating = (
+    return (
         calc_rating
         if hierarchy.get(calc_rating, 0) > hierarchy.get(fallback_rating, 0)
         else fallback_rating
     )
-    return "s" if final_rating == "g" else final_rating
 
 
 def _is_excluded_from_expansion(tag: str) -> bool:
@@ -557,9 +556,11 @@ class TagCurationContext:
 
 
 def get_curation_context(mappings=None) -> TagCurationContext:
-    """Returns a cached TagCurationContext instance."""
+    """Returns a cached TagCurationContext (or a fresh instance when custom mappings are passed)."""
+    if mappings is not None:
+        return TagCurationContext(mappings=mappings)
     if "default" not in _CONTEXT_CACHE:
-        _CONTEXT_CACHE["default"] = TagCurationContext(mappings=mappings)
+        _CONTEXT_CACHE["default"] = TagCurationContext()
     return _CONTEXT_CACHE["default"]
 
 
@@ -673,7 +674,14 @@ def apply_tag_curation(
 
 def ensure_tagme_placeholders(tags: list[str]) -> list[str]:
     """Appends tagme / artist:tagme / character:tagme / series:tagme placeholders where missing."""
-    if len(tags) < 15 and "tagme" not in tags:
+    real_tag_count = sum(
+        1
+        for t in tags
+        if t
+        and t not in {"tagme", "artist:tagme", "character:tagme", "series:tagme"}
+        and not t.startswith(("tagai:", "booru:", "triage:", "source:", "rating:"))
+    )
+    if real_tag_count < 15 and "tagme" not in tags:
         tags.append("tagme")
     if not any(t.startswith("artist:") for t in tags):
         tags.append("artist:tagme")
