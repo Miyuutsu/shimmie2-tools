@@ -511,8 +511,20 @@ def load_char_and_artist_maps(require_files: bool = False) -> tuple[dict[str, st
                     continue
                 a_raw = row[0].strip()
                 a_fixed = row[1].strip() if len(row) >= 2 and row[1] and row[1].strip() else a_raw
-                artist_map[a_raw] = a_fixed
-                artist_map[a_fixed] = a_fixed
+                if a_raw == a_fixed:
+                    artist_map.setdefault(a_raw, a_fixed)
+                else:
+                    artist_map[a_raw] = a_fixed
+                    artist_map.setdefault(a_fixed, a_fixed)
+
+        # Collapse multi-hop chains (a -> b -> c becomes a -> c) with cycle protection
+        for k in list(artist_map):
+            cur_v = artist_map[k]
+            seen = {k}
+            while cur_v in artist_map and artist_map[cur_v] != cur_v and cur_v not in seen:
+                seen.add(cur_v)
+                cur_v = artist_map[cur_v]
+            artist_map[k] = cur_v
 
     return char_map, artist_map
 

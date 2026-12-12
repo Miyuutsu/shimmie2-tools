@@ -2,16 +2,16 @@
 
 import re
 import sqlite3
-from pathlib import Path
 
 import psycopg2
 import psycopg2.extras
 import tqdm
 
-from functions.common import CACHE_PATH, STAGING_STATE_DB_PATH, TIMELINE_DB_PATH
+from functions.common import CACHE_PATH, STAGING_STATE_DB_PATH, TIMELINE_DB_PATH, resolve_log_path
 from functions.db_cache import (
     ensure_tags_in_db,
     get_shimmie_db_credentials,
+    load_char_and_artist_maps,
     load_rating_weights,
     recalculate_tag_counts,
 )
@@ -21,15 +21,29 @@ from functions.source_resolver import (
     is_recognized_prefix,
     looks_like_yyyymmdd,
 )
+from tools.dedup_db import DHASH_INDEX_PATH
 from tools.importer import _resolve_user_id
 from tools.triage import TRUSTED_BOORU_TAGS
+from tools.triage_db import TRIAGE_DB_STATE_PATH
 
 ALL_REPAIR_STEPS = (
     "pixiv-sources",
     "sparse-ratings",
     "counts",
+    "lint-tags",
+    "prune-caches",
     "staging-state",
     "posts-cache",
+)
+
+LINT_CENSOR_TAGS = (
+    "censored",
+    "mosaic_censoring",
+    "bar_censor",
+    "blur_censor",
+    "light_censor",
+    "heart_censor",
+    "novelty_censor",
 )
 
 OLD_BARE_PIXIV_RE = re.compile(r"(?:^|[/\\])(\d{5,12})_\d{1,3}(?:[_.\s-]|$)")
@@ -669,6 +683,401 @@ def _repair_posts_cache(dry_run: bool, no_vacuum: bool, log_f) -> int:
     return stub_count
 
 
+def _lint_tags(
+    pg_conn,
+    user_id: int,
+    dry_run: bool,
+    log_f,
+    *,
+    trust_earliest: bool = False,
+) -> dict[str, int]:
+    """Audits mutually exclusive tag contradictions and fixes unambiguous censor merges."""
+    mode_note = " (trust-earliest enabled)" if trust_earliest else ""
+    print(f"\n=== Step 4: Linting Contradictory Tags{mode_note} ===")
+    counts = {
+        "censor_autofix": 0,
+        "censor_review": 0,
+        "solo_conflict": 0,
+        "color_conflict": 0,
+        "rating_conflict": 0,
+    }
+    censor_list = list(LINT_CENSOR_TAGS)
+
+    with pg_conn.cursor() as cur:
+        # 1. Uncensored vs censored (excluding partially_censored)
+        cur.execute("SELECT to_regclass('public.tag_histories')")
+        has_hist = bool((r := cur.fetchone()) and r[0] is not None)
+
+        if has_hist:
+            censor_set = set(LINT_CENSOR_TAGS)
+            strip_censored_ids: list[int] = []
+            strip_uncensored_ids: list[int] = []
+
+            if trust_earliest:
+                cur.execute(
+                    """
+                    WITH conflicts AS (
+                        SELECT DISTINCT it1.image_id
+                        FROM image_tags it1
+                        JOIN tags t1 ON t1.id = it1.tag_id AND t1.tag = 'uncensored'
+                        JOIN image_tags it2 ON it2.image_id = it1.image_id
+                        JOIN tags t2 ON t2.id = it2.tag_id AND t2.tag = ANY(%s)
+                        WHERE NOT EXISTS (
+                            SELECT 1
+                            FROM image_tags it_p
+                            JOIN tags t_p ON t_p.id = it_p.tag_id
+                            WHERE it_p.image_id = it1.image_id
+                              AND t_p.tag = 'partially_censored'
+                        )
+                    )
+                    SELECT
+                        c.image_id,
+                        array_agg(LOWER(th.tags) ORDER BY th.id ASC)
+                            FILTER (WHERE th.tags IS NOT NULL)
+                    FROM conflicts c
+                    LEFT JOIN tag_histories th ON th.image_id = c.image_id
+                    GROUP BY c.image_id
+                    """,
+                    (censor_list,),
+                )
+                for img_id, hist_list in cur.fetchall():
+                    iid = int(img_id)
+                    action: str | None = None
+                    for tag_str in hist_list or ():
+                        tset = set(tag_str.split())
+                        had_unc = "uncensored" in tset
+                        had_cen = not tset.isdisjoint(censor_set)
+                        if had_unc and had_cen:
+                            # First censor state was already conflicted — do not guess
+                            break
+                        if had_unc:
+                            action = "strip_censored"
+                            break
+                        if had_cen:
+                            action = "strip_uncensored"
+                            break
+
+                    if action == "strip_censored":
+                        strip_censored_ids.append(iid)
+                        log_f.write(
+                            f"[LINT_CENSOR_FIX] post={iid} action=strip_censored (earliest)\n"
+                        )
+                    elif action == "strip_uncensored":
+                        strip_uncensored_ids.append(iid)
+                        log_f.write(
+                            f"[LINT_CENSOR_FIX] post={iid} action=strip_uncensored (earliest)\n"
+                        )
+                    else:
+                        counts["censor_review"] += 1
+                        log_f.write(f"[LINT_CENSOR_REVIEW] post={iid}\n")
+            else:
+                cur.execute(
+                    """
+                    WITH conflicts AS (
+                        SELECT DISTINCT it1.image_id
+                        FROM image_tags it1
+                        JOIN tags t1 ON t1.id = it1.tag_id AND t1.tag = 'uncensored'
+                        JOIN image_tags it2 ON it2.image_id = it1.image_id
+                        JOIN tags t2 ON t2.id = it2.tag_id AND t2.tag = ANY(%s)
+                        WHERE NOT EXISTS (
+                            SELECT 1
+                            FROM image_tags it_p
+                            JOIN tags t_p ON t_p.id = it_p.tag_id
+                            WHERE it_p.image_id = it1.image_id
+                              AND t_p.tag = 'partially_censored'
+                        )
+                    )
+                    SELECT
+                        c.image_id,
+                        latest.user_ip,
+                        lower(prev.tags)
+                    FROM conflicts c
+                    LEFT JOIN LATERAL (
+                        SELECT id, user_ip
+                        FROM tag_histories
+                        WHERE image_id = c.image_id
+                        ORDER BY id DESC
+                        LIMIT 1
+                    ) latest ON TRUE
+                    LEFT JOIN LATERAL (
+                        SELECT tags
+                        FROM tag_histories
+                        WHERE image_id = c.image_id AND id < latest.id
+                        ORDER BY id DESC
+                        LIMIT 1
+                    ) prev ON latest.id IS NOT NULL
+                    """,
+                    (censor_list,),
+                )
+                for img_id, latest_ip, prev_tags in cur.fetchall():
+                    iid = int(img_id)
+                    if latest_ip == "127.0.0.1" and prev_tags:
+                        prev_set = set(prev_tags.split())
+                        had_unc = "uncensored" in prev_set
+                        had_cen = not prev_set.isdisjoint(censor_set)
+                        if had_unc and not had_cen:
+                            strip_censored_ids.append(iid)
+                            log_f.write(f"[LINT_CENSOR_FIX] post={iid} action=strip_censored\n")
+                            continue
+                        if had_cen and not had_unc:
+                            strip_uncensored_ids.append(iid)
+                            log_f.write(f"[LINT_CENSOR_FIX] post={iid} action=strip_uncensored\n")
+                            continue
+                    counts["censor_review"] += 1
+                    log_f.write(f"[LINT_CENSOR_REVIEW] post={iid}\n")
+
+            counts["censor_autofix"] = len(strip_censored_ids) + len(strip_uncensored_ids)
+            if not dry_run and counts["censor_autofix"]:
+                if strip_censored_ids:
+                    cur.execute(
+                        """
+                        DELETE FROM image_tags it
+                        USING tags t
+                        WHERE it.tag_id = t.id
+                          AND it.image_id = ANY(%s)
+                          AND t.tag = ANY(%s)
+                        """,
+                        (strip_censored_ids, censor_list),
+                    )
+                if strip_uncensored_ids:
+                    cur.execute(
+                        """
+                        DELETE FROM image_tags it
+                        USING tags t
+                        WHERE it.tag_id = t.id
+                          AND it.image_id = ANY(%s)
+                          AND t.tag = 'uncensored'
+                        """,
+                        (strip_uncensored_ids,),
+                    )
+
+                fixed_ids = strip_censored_ids + strip_uncensored_ids
+                cur.execute(
+                    """
+                    SELECT it.image_id, string_agg(t.tag, ' ' ORDER BY t.tag)
+                    FROM image_tags it
+                    JOIN tags t ON t.id = it.tag_id
+                    WHERE it.image_id = ANY(%s)
+                    GROUP BY it.image_id
+                    """,
+                    (fixed_ids,),
+                )
+                hist_rows = [
+                    (int(iid), user_id, "127.0.0.1", tag_str)
+                    for iid, tag_str in cur.fetchall()
+                    if tag_str
+                ]
+                if hist_rows:
+                    psycopg2.extras.execute_values(
+                        cur,
+                        "INSERT INTO tag_histories (image_id, user_id, user_ip, tags) VALUES %s",
+                        hist_rows,
+                        page_size=5000,
+                    )
+
+                cur.execute(
+                    "SELECT id FROM tags WHERE tag = ANY(%s)",
+                    (["uncensored", *censor_list],),
+                )
+                recalculate_tag_counts(
+                    cur, [int(r[0]) for r in cur.fetchall()], prune_orphans=False
+                )
+                pg_conn.commit()
+
+        # 2. Solo / gender contradictions (audit-only)
+        for tag_a, tag_b in (
+            ("1girl", "solo_male"),
+            ("1boy", "solo_female"),
+            ("solo", "2girls"),
+            ("solo", "2boys"),
+        ):
+            cur.execute(
+                """
+                SELECT it1.image_id
+                FROM image_tags it1
+                JOIN tags t1 ON t1.id = it1.tag_id AND t1.tag = %s
+                JOIN image_tags it2 ON it2.image_id = it1.image_id
+                JOIN tags t2 ON t2.id = it2.tag_id AND t2.tag = %s
+                """,
+                (tag_a, tag_b),
+            )
+            for (iid,) in cur.fetchall():
+                counts["solo_conflict"] += 1
+                log_f.write(f"[LINT_SOLO_CONFLICT] post={iid} pair={tag_a}+{tag_b}\n")
+
+        # 3. Monochrome vs colored (audit-only)
+        cur.execute(
+            """
+            SELECT DISTINCT it1.image_id
+            FROM image_tags it1
+            JOIN tags t1 ON t1.id = it1.tag_id AND t1.tag = 'monochrome'
+            JOIN image_tags it2 ON it2.image_id = it1.image_id
+            JOIN tags t2 ON t2.id = it2.tag_id AND t2.tag IN ('colored', 'full_color')
+            """
+        )
+        for (iid,) in cur.fetchall():
+            counts["color_conflict"] += 1
+            log_f.write(f"[LINT_COLOR_CONFLICT] post={iid}\n")
+
+        # 4. Explicit-weight tags on rating='s' posts (audit-only)
+        rating_map = load_rating_weights(require_file=False)
+        explicit_tags = [t for t, w in rating_map.items() if w > 250]
+        if explicit_tags:
+            cur.execute(
+                """
+                SELECT DISTINCT i.id, t.tag
+                FROM images i
+                JOIN image_tags it ON it.image_id = i.id
+                JOIN tags t ON t.id = it.tag_id
+                WHERE i.rating = 's'
+                  AND t.tag = ANY(%s)
+                ORDER BY i.id ASC
+                """,
+                (explicit_tags,),
+            )
+            seen_rating_ids: set[int] = set()
+            for iid, tname in cur.fetchall():
+                iid_int = int(iid)
+                seen_rating_ids.add(iid_int)
+                log_f.write(f"[LINT_RATING_CONFLICT] post={iid_int} rating=s tag={tname}\n")
+            counts["rating_conflict"] = len(seen_rating_ids)
+
+    fix_lbl = "auto-fixable" if dry_run else "fixed"
+    print(
+        f"  -> Censor conflicts: {counts['censor_autofix']:,} {fix_lbl}, "
+        f"{counts['censor_review']:,} manual review | "
+        f"Solo clashes: {counts['solo_conflict']:,} | "
+        f"Monochrome/color: {counts['color_conflict']:,} | "
+        f"Safe w/ explicit tag: {counts['rating_conflict']:,}"
+    )
+    return counts
+
+
+def _prune_caches(pg_conn, dry_run: bool, no_vacuum: bool, log_f) -> None:
+    """Prunes deleted post rows from SQLite caches and canonicalizes stale timeline_index.db artists."""
+    print("\n=== Step 5: Pruning Stale SQLite Cache Rows & Normalizing Timeline Artists ===")
+    with pg_conn.cursor() as cur:
+        cur.execute("SELECT id, hash FROM images")
+        live_ids: set[int] = set()
+        live_hashes: set[str] = set()
+        for iid, hsh in cur.fetchall():
+            live_ids.add(int(iid))
+            if hsh:
+                live_hashes.add(str(hsh).strip().lower())
+
+    # 1. triage_db_state.db
+    if TRIAGE_DB_STATE_PATH.is_file():
+        size_before = TRIAGE_DB_STATE_PATH.stat().st_size
+        with sqlite3.connect(TRIAGE_DB_STATE_PATH) as conn:
+            dead_tp = [
+                int(r[0])
+                for r in conn.execute("SELECT image_id FROM triaged_posts")
+                if int(r[0]) not in live_ids
+            ]
+            dead_sc = [
+                str(r[0])
+                for r in conn.execute("SELECT DISTINCT image_hash FROM triage_scores")
+                if str(r[0]).lower() not in live_hashes
+            ]
+            log_f.write(
+                f"[PRUNE_TRIAGE_DB] dead_triaged_posts={len(dead_tp):,}, "
+                f"dead_triage_scores={len(dead_sc):,}\n"
+            )
+            if not dry_run and (dead_tp or dead_sc):
+                for i in range(0, len(dead_tp), 900):
+                    chunk = dead_tp[i : i + 900]
+                    placeholders = ",".join(["?"] * len(chunk))
+                    conn.execute(
+                        f"DELETE FROM triaged_posts WHERE image_id IN ({placeholders})", chunk
+                    )
+                for i in range(0, len(dead_sc), 900):
+                    chunk = dead_sc[i : i + 900]
+                    placeholders = ",".join(["?"] * len(chunk))
+                    conn.execute(
+                        f"DELETE FROM triage_scores WHERE image_hash IN ({placeholders})", chunk
+                    )
+                conn.commit()
+                if not no_vacuum:
+                    conn.execute("VACUUM")
+        size_after = TRIAGE_DB_STATE_PATH.stat().st_size
+        print(
+            f"  -> triage_db_state.db: {len(dead_tp):,} stale triaged_posts, "
+            f"{len(dead_sc):,} stale triage_scores "
+            f"({size_before / 1_048_576:.2f} MB -> {size_after / 1_048_576:.2f} MB)"
+        )
+
+    # 2. dhash_index.db
+    if DHASH_INDEX_PATH.is_file():
+        size_before = DHASH_INDEX_PATH.stat().st_size
+        with sqlite3.connect(DHASH_INDEX_PATH) as conn:
+            dead_dh = [
+                int(r[0])
+                for r in conn.execute("SELECT image_id FROM image_dhashes")
+                if int(r[0]) not in live_ids
+            ]
+            dead_dp = [
+                int(r[0])
+                for r in conn.execute("SELECT small_id, master_id FROM downscale_pairs")
+                if int(r[0]) not in live_ids or int(r[1]) not in live_ids
+            ]
+            log_f.write(
+                f"[PRUNE_DHASH_DB] dead_image_dhashes={len(dead_dh):,}, "
+                f"dead_downscale_pairs={len(dead_dp):,}\n"
+            )
+            if not dry_run and (dead_dh or dead_dp):
+                for i in range(0, len(dead_dh), 900):
+                    chunk = dead_dh[i : i + 900]
+                    placeholders = ",".join(["?"] * len(chunk))
+                    conn.execute(
+                        f"DELETE FROM image_dhashes WHERE image_id IN ({placeholders})", chunk
+                    )
+                for i in range(0, len(dead_dp), 900):
+                    chunk = dead_dp[i : i + 900]
+                    placeholders = ",".join(["?"] * len(chunk))
+                    conn.execute(
+                        f"DELETE FROM downscale_pairs WHERE small_id IN ({placeholders})", chunk
+                    )
+                conn.commit()
+                if not no_vacuum:
+                    conn.execute("VACUUM")
+        size_after = DHASH_INDEX_PATH.stat().st_size
+        print(
+            f"  -> dhash_index.db:     {len(dead_dh):,} stale image_dhashes, "
+            f"{len(dead_dp):,} stale downscale_pairs "
+            f"({size_before / 1_048_576:.2f} MB -> {size_after / 1_048_576:.2f} MB)"
+        )
+
+    # 3. timeline_index.db — canonicalize stale artist slugs via artists.db
+    if TIMELINE_DB_PATH.is_file():
+        _, raw_artist_map = load_char_and_artist_maps(require_files=False)
+        artist_map = {
+            k.strip().lower(): v.strip().lower() for k, v in raw_artist_map.items() if k and v
+        }
+        with sqlite3.connect(TIMELINE_DB_PATH) as conn:
+            renames: list[tuple[str, str]] = []
+            for (raw_a,) in conn.execute("SELECT DISTINCT artist FROM timeline_items"):
+                if not raw_a:
+                    continue
+                canon = artist_map.get(raw_a.strip().lower())
+                if canon and canon != raw_a:
+                    renames.append((canon, raw_a))
+            log_f.write(f"[TIMELINE_ARTIST_RENAMES] distinct_slugs={len(renames):,}\n")
+            updated_rows = 0
+            if not dry_run and renames:
+                for canon, old_a in renames:
+                    updated_rows += conn.execute(
+                        "UPDATE timeline_items SET artist = ? WHERE artist = ?",
+                        (canon, old_a),
+                    ).rowcount
+                conn.commit()
+                if not no_vacuum:
+                    conn.execute("VACUUM")
+        print(
+            f"  -> timeline_index.db:  {len(renames):,} stale artist slug(s) to canonicalize"
+            + (f" ({updated_rows:,} rows updated)" if not dry_run and renames else "")
+        )
+
+
 def run_repair_db(args) -> None:
     """Main CLI entry point for repair-db."""
     dry_run = bool(getattr(args, "dry_run", False))
@@ -688,7 +1097,10 @@ def run_repair_db(args) -> None:
     else:
         selected = list(ALL_REPAIR_STEPS)
 
-    needs_pg = any(s in selected for s in ("pixiv-sources", "sparse-ratings", "counts"))
+    needs_pg = any(
+        s in selected
+        for s in ("pixiv-sources", "sparse-ratings", "counts", "lint-tags", "prune-caches")
+    )
     pg_conn = None
     user_id = 0
 
@@ -701,13 +1113,14 @@ def run_repair_db(args) -> None:
             print(f"[ERROR] Could not load DB credentials from {args.spath}")
             return
         pg_conn = psycopg2.connect(**db_config)
-        if "pixiv-sources" in selected:
+        if "pixiv-sources" in selected or "lint-tags" in selected:
             effective_user = getattr(args, "user", None) or str(db_config.get("user") or "")
             with pg_conn.cursor() as cur:
                 user_id = _resolve_user_id(cur, effective_user)
 
-    log_path = Path(
-        getattr(args, "log", None) or ("repair_db_dry_run.log" if dry_run else "repair_db.log")
+    log_path = resolve_log_path(
+        getattr(args, "log", None),
+        "repair_db_dry_run.log" if dry_run else "repair_db.log",
     )
     mode_lbl = "DRY RUN" if dry_run else "LIVE APPLY"
     print(f"=== Shimmie2 Master Database Repair ({mode_lbl}) ===")
@@ -725,6 +1138,16 @@ def run_repair_db(args) -> None:
                 _repair_sparse_ratings(pg_conn, smax, dry_run, log_f)
             if "counts" in selected and pg_conn is not None:
                 _repair_counts(pg_conn, dry_run, log_f)
+            if "lint-tags" in selected and pg_conn is not None:
+                _lint_tags(
+                    pg_conn,
+                    user_id,
+                    dry_run,
+                    log_f,
+                    trust_earliest=bool(getattr(args, "lint_trust_earliest", False)),
+                )
+            if "prune-caches" in selected and pg_conn is not None:
+                _prune_caches(pg_conn, dry_run, no_vacuum, log_f)
             if "staging-state" in selected:
                 _repair_staging_state(dry_run, log_f)
             if "posts-cache" in selected:

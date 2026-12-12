@@ -10,6 +10,7 @@ from pathlib import Path
 
 ROOT_DIR = Path(__file__).parent.parent.resolve()
 DB_DIR = ROOT_DIR / "database"
+LOG_DIR = ROOT_DIR / "logs"
 
 ADB_PATH = DB_DIR / "artists.db"
 CACHE_PATH = DB_DIR / "posts_cache.db"
@@ -39,7 +40,13 @@ class _XattrConfig:
     write: bool = False
 
 
+@dataclass(slots=True)
+class _LogConfig:
+    log_dir: Path = LOG_DIR
+
+
 _XATTR = _XattrConfig()
+_LOG_CFG = _LogConfig()
 
 
 @dataclass(slots=True)
@@ -50,6 +57,24 @@ class BlacklistConfig:
     preserve_tags: set[str] = field(default_factory=set)
     ignore_tags: set[str] = field(default_factory=set)
     prefilter_tags: set[str] = field(default_factory=set)
+
+
+def set_log_dir(path: str | Path | None) -> None:
+    """Configures the default output directory used for tool logs and review CSVs."""
+    if not path:
+        _LOG_CFG.log_dir = LOG_DIR
+        return
+    p = Path(path).expanduser()
+    _LOG_CFG.log_dir = p if p.is_absolute() else (ROOT_DIR / p)
+
+
+def resolve_log_path(explicit_path: str | Path | None, default_filename: str) -> Path:
+    """Routes default log/report files into LOG_DIR while honoring explicit paths and creating parent dirs."""
+    target = (
+        Path(explicit_path).expanduser() if explicit_path else (_LOG_CFG.log_dir / default_filename)
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target
 
 
 def set_xattr_mode(read: bool = False, write: bool = False) -> None:

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import psycopg2
 
+from functions.common import resolve_log_path
 from functions.db_cache import get_shimmie_db_credentials, save_tagmap_entries
 
 NAMESPACE_PREFIX_RE = re.compile(r"[a-z0-9_-]{1,20}")
@@ -234,7 +235,7 @@ def tag_dump(args) -> None:
     exclude_substrings = _parse_comma_list(getattr(args, "exclude", ""))
 
     out_path = Path(args.out)
-    log_path = out_path.with_suffix(".log")
+    log_path = resolve_log_path(None, f"{out_path.stem}.log")
 
     print(
         f"[*] Querying tags with count <= {min_count:,} (auto-_DROP_ threshold: <= {drop_threshold:,})..."

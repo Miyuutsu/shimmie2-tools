@@ -1,0 +1,42 @@
+# Copy to shimmie_tools.toml (gitignored) to set persistent CLI defaults.
+# Any flag passed on the command line overrides the value in this file.
+# You can also point to an alternate config via `--config /path/to/file.toml`
+# or the `SHIMMIE_CONFIG` environment variable.
+
+[defaults]
+spath = "/path/to/shimmie2"
+threads = 8
+# user = "admin"           # Optional Shimmie2 username for history/pool entries
+# log_dir = "logs"         # Directory for default command logs/reports
+
+[triage]
+dedup_downscales = true
+min_long_side = 801
+# reso_fluff = "1024x536,1200x630"
+# reso_protect = "800x600"
+xattr = true
+
+[triage-db]
+granular_tags = true
+min_long_side = 801
+
+[dedup-db]
+max_hamming = 1
+min_area_ratio = 1.25
+max_ratio_diff = 0.025
+max_mae = 1.5
+max_block_diff = 2.0
+
+[make-csv]
+threads = 4
+batch = 100
+direct_import = true
+update_cache = true
+xattr = true
+
+[sync-pools]
+prune_empty = true
+
+[export-posts]
+link_mode = "symlink"      # symlink | hardlink | copy
+layout = "flat"            # flat | by-artist

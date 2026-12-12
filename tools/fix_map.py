@@ -9,7 +9,7 @@ from pathlib import Path
 import psycopg2
 import psycopg2.extras
 
-from functions.common import TAGMAP_DB_PATH
+from functions.common import TAGMAP_DB_PATH, resolve_log_path
 from functions.db_cache import (
     ensure_tags_in_db,
     get_shimmie_db_credentials,
@@ -306,12 +306,142 @@ def _write_cleaned_output(
             samp = int(float(samp_raw)) if samp_raw and _is_number(samp_raw) else 0
             entries.append((s_t, c_t, conf, samp))
         save_tagmap_entries(entries, out_path)
+        with sqlite3.connect(out_path) as conn:
+            conn.execute("VACUUM")
         return
 
     with out_path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(cleaned_rows)
+
+
+def _flatten_target_tokens(start_key: str, mapping: dict[str, str], max_depth: int = 10) -> str:
+    """Flattens multi-hop rewrite targets to a 1-hop fixed point while avoiding cycles."""
+    tokens = mapping[start_key].split()
+    for _ in range(max_depth):
+        next_tokens: list[str] = []
+        changed = False
+        for tok in tokens:
+            if tok == start_key:
+                if tok not in next_tokens:
+                    next_tokens.append(tok)
+                continue
+            nxt = mapping.get(tok)
+            if nxt and nxt != "_DROP_":
+                nxt_parts = nxt.split()
+                if start_key in nxt_parts and start_key not in tokens:
+                    if tok not in next_tokens:
+                        next_tokens.append(tok)
+                    continue
+                for part in nxt_parts:
+                    if part not in next_tokens:
+                        next_tokens.append(part)
+                if nxt_parts != [tok]:
+                    changed = True
+            elif tok not in next_tokens:
+                next_tokens.append(tok)
+        tokens = next_tokens
+        if not changed:
+            break
+    return " ".join(tokens)
+
+
+def _sanitize_graph_rules(
+    rows: list[dict[str, str]],
+    *,
+    strip_drops: bool,
+) -> tuple[
+    list[dict[str, str]],
+    int,
+    list[tuple[str, str, str]],
+    list[tuple[str, str, str]],
+]:
+    """Strips _DROP_ bloat/collisions, breaks 2-cycles & alias-implication loops, and flattens chains."""
+    stripped_drops = 0
+    graph_purged: list[tuple[str, str, str]] = []
+    flattened_log: list[tuple[str, str, str]] = []
+
+    by_key: dict[str, dict[str, str]] = {}
+    for row in rows:
+        s_tag = (row.get("Sidecar_Tag") or "").strip()
+        c_tag = (row.get("Canonical_Tag") or "").strip()
+        if not s_tag or not c_tag:
+            continue
+        if c_tag == "_DROP_" and strip_drops:
+            stripped_drops += 1
+            continue
+        by_key[s_tag] = row
+
+    # If keeping _DROP_ rows, still drop any _DROP_ colliding with a rewrite target or core prefix
+    if not strip_drops:
+        protected_targets = {
+            tok
+            for row in by_key.values()
+            if row["Canonical_Tag"] != "_DROP_"
+            for tok in row["Canonical_Tag"].split()
+        }
+        protected_prefixes = ("meta:", "booru:", "character:", "series:", "tagai:")
+        for s_tag in list(by_key):
+            if by_key[s_tag]["Canonical_Tag"] != "_DROP_":
+                continue
+            if s_tag in protected_targets or s_tag.startswith(protected_prefixes):
+                by_key.pop(s_tag)
+                graph_purged.append((s_tag, "_DROP_", "Protected target/prefix _DROP_ collision"))
+
+    # 1. Break exact 2-cycles (A <-> B) by dropping both sides
+    single_rewrites = {
+        k: r["Canonical_Tag"]
+        for k, r in by_key.items()
+        if r["Canonical_Tag"] != "_DROP_" and " " not in r["Canonical_Tag"]
+    }
+    cycle_keys: set[str] = set()
+    for a, b in single_rewrites.items():
+        if b in single_rewrites and single_rewrites[b] == a and a != b:
+            cycle_keys.add(a)
+            cycle_keys.add(b)
+    for k in sorted(cycle_keys):
+        old_v = by_key.pop(k)["Canonical_Tag"]
+        graph_purged.append((k, old_v, "Exact 2-cycle (A <-> B)"))
+
+    # 2. Break alias <-> implication loops (A -> B and B -> "... A ...") by dropping the alias A -> B
+    imp_loop_keys: list[str] = []
+    for a, row in list(by_key.items()):
+        b = row["Canonical_Tag"]
+        if b == "_DROP_" or " " in b:
+            continue
+        b_row = by_key.get(b)
+        if (
+            b_row
+            and b_row["Canonical_Tag"] != "_DROP_"
+            and " " in b_row["Canonical_Tag"]
+            and a in b_row["Canonical_Tag"].split()
+        ):
+            imp_loop_keys.append(a)
+    for k in sorted(imp_loop_keys):
+        old_v = by_key.pop(k)["Canonical_Tag"]
+        graph_purged.append((k, old_v, "Alias <-> implication loop"))
+
+    # 3. Flatten multi-hop chains and drop any resulting self-loops
+    active_map = {
+        k: r["Canonical_Tag"] for k, r in by_key.items() if r["Canonical_Tag"] != "_DROP_"
+    }
+    final_rows: list[dict[str, str]] = []
+    for s_tag, row in by_key.items():
+        c_tag = row["Canonical_Tag"]
+        if c_tag == "_DROP_":
+            final_rows.append(row)
+            continue
+        new_c = _flatten_target_tokens(s_tag, active_map)
+        if new_c == s_tag:
+            graph_purged.append((s_tag, c_tag, "Self-loop after chain flattening"))
+            continue
+        if new_c != c_tag:
+            flattened_log.append((s_tag, c_tag, new_c))
+            row["Canonical_Tag"] = new_c
+        final_rows.append(row)
+
+    return final_rows, stripped_drops, graph_purged, flattened_log
 
 
 def fix_curation_map(args) -> None:
@@ -323,7 +453,7 @@ def fix_curation_map(args) -> None:
         return
 
     out_path = Path(args.out) if getattr(args, "out", None) else in_path
-    log_path = out_path.with_suffix(".fix.log")
+    log_path = resolve_log_path(None, f"{out_path.stem}.fix.log")
 
     mappings = load_mappings()
     ctx = get_curation_context(mappings)
@@ -406,31 +536,46 @@ def fix_curation_map(args) -> None:
 
         cleaned_rows.append(row)
 
+    strip_drops = bool(getattr(args, "strip_drops", False))
+    cleaned_rows, stripped_drops, graph_purged, flattened_log = _sanitize_graph_rules(
+        cleaned_rows, strip_drops=strip_drops
+    )
+    purged_poison.extend(graph_purged)
+
     _write_cleaned_output(in_path, out_path, fieldnames, cleaned_rows)
 
     with log_path.open("w", encoding="utf-8") as f:
         f.write("=== CURATION MAP AUDIT & REPAIR LOG ===\n")
         f.write(f"Input Rows:               {len(raw_rows):,}\n")
         f.write(f"Output Rows:              {len(cleaned_rows):,}\n")
+        f.write(f"Stripped _DROP_ Rules:    {stripped_drops:,}\n")
         f.write(f"Repaired Comma-Shift Rows:{len(repaired_comma_rows):,}\n")
-        f.write(f"Purged Poisoned Rules:    {len(purged_poison):,}\n")
+        f.write(f"Purged Poison/Cycle Rules:{len(purged_poison):,}\n")
+        f.write(f"Flattened Multi-Hop Rules:{len(flattened_log):,}\n")
         f.write(f"Rescued to Real Mappings: {len(rescued_mappings):,}\n\n")
 
         f.write("=== 0. REPAIRED UNQUOTED COMMA / EXTRA COLUMN ROWS ===\n")
         for s_t, old_c, fixed in repaired_comma_rows:
             f.write(f"  - '{s_t}' | '{old_c}' -> '{fixed}'\n")
 
-        f.write("\n=== 1. PURGED POISONED RULES ===\n")
+        f.write("\n=== 1. PURGED POISONED & CYCLE RULES ===\n")
         for s_t, c_t, reason in purged_poison:
             f.write(f"  - {s_t} -> {c_t} ({reason})\n")
 
-        f.write("\n=== 2. RESCUED MAPPINGS (FROM _DROP_ / BLANK) ===\n")
+        f.write("\n=== 2. FLATTENED MULTI-HOP CHAINS ===\n")
+        for s_t, old_c, new_c in flattened_log:
+            f.write(f"  - {s_t}: '{old_c}' -> '{new_c}'\n")
+
+        f.write("\n=== 3. RESCUED MAPPINGS (FROM _DROP_ / BLANK) ===\n")
         for s_t, old_c, new_c in rescued_mappings:
             f.write(f"  - {s_t}: '{old_c}' -> '{new_c}'\n")
 
     print(f"[✓] Fixed map written to {out_path.resolve()} (Log: {log_path.resolve()})")
+    if stripped_drops:
+        print(f"    -> Stripped {stripped_drops:,} _DROP_ rules (--strip-drops)")
     print(f"    -> Repaired {len(repaired_comma_rows):,} comma-shifted rows")
-    print(f"    -> Purged {len(purged_poison):,} poisoned rules")
+    print(f"    -> Purged {len(purged_poison):,} poisoned/cycle rules")
+    print(f"    -> Flattened {len(flattened_log):,} multi-hop chains")
     print(f"    -> Rescued {len(rescued_mappings):,} tags into canonical/prefixed mappings")
 
     if revert_list := getattr(args, "revert", None):

@@ -419,13 +419,14 @@ class TagCurationContext:
                     "series:tagme",
                 }:
                     continue
-                second_res = resolve_prefixed_tag(cur_tok)
-                if second_res == "_DROP_":
-                    continue
-                if second_res is not None:
-                    final_tokens.extend(second_res.split())
-                else:
-                    final_tokens.append(cur_tok)
+                for sub_tok in cur_tok.split() if " " in cur_tok else [cur_tok]:
+                    second_res = resolve_prefixed_tag(sub_tok)
+                    if second_res == "_DROP_":
+                        continue
+                    if second_res is not None:
+                        final_tokens.extend(second_res.split())
+                    else:
+                        final_tokens.append(sub_tok)
 
         return tuple(final_tokens)
 
@@ -487,7 +488,18 @@ class TagCurationContext:
                 if not base_c or base_c == "tagme":
                     continue
                 results.append(f"character:{base_c}")
-                results.extend(self.extract_character_series(base_c))
+                for s_tag in self.extract_character_series(base_c):
+                    for s_tok in self._normalize_single_token(s_tag, lookup_map):
+                        if s_tok.startswith("series:"):
+                            clean_s = self._clean_series_name(s_tok.split(":", 1)[1])
+                            if clean_s and clean_s != "tagme":
+                                results.append(
+                                    "series:original"
+                                    if clean_s in {"none", "original"}
+                                    else f"series:{clean_s}"
+                                )
+                        elif s_tok:
+                            results.append(s_tok)
                 continue
 
             if norm_tag.startswith("artist:"):
@@ -510,7 +522,18 @@ class TagCurationContext:
                 if norm_tag in self.char_map:
                     matched_entity = True
                     results.append(f"character:{norm_tag}")
-                    results.extend(self.extract_character_series(norm_tag))
+                    for s_tag in self.extract_character_series(norm_tag):
+                        for s_tok in self._normalize_single_token(s_tag, lookup_map):
+                            if s_tok.startswith("series:"):
+                                clean_s = self._clean_series_name(s_tok.split(":", 1)[1])
+                                if clean_s and clean_s != "tagme":
+                                    results.append(
+                                        "series:original"
+                                        if clean_s in {"none", "original"}
+                                        else f"series:{clean_s}"
+                                    )
+                            elif s_tok:
+                                results.append(s_tok)
 
                 if norm_tag in self.artist_map:
                     matched_entity = True

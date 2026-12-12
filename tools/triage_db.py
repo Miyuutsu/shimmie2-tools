@@ -24,7 +24,7 @@ from functions.ai_tagger import (
     prep_tagger_pad_uint8,
     resolve_torch_device,
 )
-from functions.common import DB_DIR, VIDEO_EXTS
+from functions.common import DB_DIR, VIDEO_EXTS, resolve_log_path
 from functions.db_cache import (
     ensure_tags_in_db,
     get_shimmie_db_credentials,
@@ -554,10 +554,9 @@ def run_triage_db(args) -> None:
     exclude_tag_names = _parse_tag_csv(getattr(args, "exclude_tag", ""))
     target_tag_name = (getattr(args, "target_tag", "") or "").strip() or None
 
-    log_path = Path(
-        args.log
-        if getattr(args, "log", None)
-        else ("triage_db_dry_run.log" if dry_run else "triage_db.log")
+    log_path = resolve_log_path(
+        getattr(args, "log", None),
+        "triage_db_dry_run.log" if dry_run else "triage_db.log",
     )
 
     state_conn = _init_state_db(TRIAGE_DB_STATE_PATH)

@@ -1,13 +1,12 @@
 """Updates Shimmie2 tags from posts_cache.db and audits/enriches tags using cached triage-db EVA02 scores."""
 
 import sqlite3
-from pathlib import Path
 
 import psycopg2
 import psycopg2.extras
 import tqdm
 
-from functions.common import CACHE_PATH
+from functions.common import CACHE_PATH, resolve_log_path
 from functions.db_cache import (
     ensure_tags_in_db,
     get_shimmie_db_credentials,
@@ -638,8 +637,9 @@ def run_update_tags(args) -> None:
     dynamic_mappings = load_tagmap(getattr(args, "use_map_csv", None))
     ctx = get_curation_context(mappings)
 
-    log_path = Path(
-        getattr(args, "log", None) or ("update_tags_dry_run.log" if dry_run else "update_tags.log")
+    log_path = resolve_log_path(
+        getattr(args, "log", None),
+        "update_tags_dry_run.log" if dry_run else "update_tags.log",
     )
     mode_lbl = "DRY RUN" if dry_run else "LIVE APPLY"
     print(f"=== Shimmie2 Tag Updater ({mode_lbl}) ===")

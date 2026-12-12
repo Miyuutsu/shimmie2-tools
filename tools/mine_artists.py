@@ -19,7 +19,7 @@ import orjson
 import psycopg2
 import tqdm
 
-from functions.common import ADB_PATH, DB_DIR
+from functions.common import ADB_PATH, DB_DIR, resolve_log_path
 from functions.db_cache import get_shimmie_db_credentials
 from functions.tags_curation import load_tag_groups_metadata
 from tools.triage import TRUSTED_BOORU_TAGS
@@ -28,7 +28,17 @@ DANBOORU_CACHE_DB_PATH = DB_DIR / "danbooru_wiki_cache.db"
 DANBOORU_BASE_URL = "https://danbooru.donmai.us"
 USER_AGENT = "shimmie2-tools/0.5 (artist-alias-miner)"
 
+AUTHORITATIVE_BOORU_TAGS = (
+    "booru:danbooru",
+    "booru:gelbooru",
+    "booru:e621",
+    "booru:yandere",
+    "booru:konachan",
+    "booru:safebooru",
+)
+
 WHITESPACE_RE = re.compile(r"\s+")
+ARTIST_PUNCT_RE = re.compile(r"[_-]")
 HTML_BREAK_RE = re.compile(
     r"(?:<br\s*/?>|</p>|</li>|</div>|<h[1-6][^>]*>|</h[1-6]>)", re.IGNORECASE
 )
@@ -980,6 +990,170 @@ def _lookup_unresolved_via_danbooru_api(
     return discovered
 
 
+def _fetch_candidate_auth_counts(
+    db_config: dict | None,
+    candidate_slugs: set[str],
+) -> dict[str, int]:
+    """Counts posts per candidate artist that carry at least one authoritative booru:* tag."""
+    if not db_config or not candidate_slugs:
+        return {}
+
+    target_tags = [f"artist:{s}" for s in candidate_slugs]
+    auth_counts: dict[str, int] = {}
+    with psycopg2.connect(**db_config) as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT id FROM tags WHERE tag = ANY(%s)",
+            (list(AUTHORITATIVE_BOORU_TAGS),),
+        )
+        auth_booru_ids = [int(r[0]) for r in cur.fetchall()]
+        if not auth_booru_ids:
+            return {}
+
+        cur.execute("SELECT id, tag FROM tags WHERE tag = ANY(%s)", (target_tags,))
+        tag_rows = cur.fetchall()
+        if not tag_rows:
+            return {}
+
+        tid_to_slug = {int(tid): t.split(":", 1)[1].lower() for tid, t in tag_rows}
+        cur.execute(
+            """
+            SELECT it.tag_id, COUNT(*)
+            FROM image_tags it
+            WHERE it.tag_id = ANY(%s)
+              AND EXISTS (
+                  SELECT 1
+                  FROM image_tags it_b
+                  WHERE it_b.image_id = it.image_id
+                    AND it_b.tag_id = ANY(%s)
+              )
+            GROUP BY it.tag_id
+            """,
+            (list(tid_to_slug), auth_booru_ids),
+        )
+        for tid, cnt in cur.fetchall():
+            if slug := tid_to_slug.get(int(tid)):
+                auth_counts[slug] = int(cnt or 0)
+
+    return auth_counts
+
+
+def _is_stylized_split(alias: str, canon: str, alias_cnt: int, canon_cnt: int) -> bool:
+    """Blocks stylized syllable/single-letter splits (e.g. morphin_e, ki_yo_sa_n) unless canon dominates."""
+    p_diff = abs((alias.count("_") + alias.count("-")) - (canon.count("_") + canon.count("-")))
+    if p_diff >= 3:
+        return True
+    a_single = any(len(p) == 1 and p.isalpha() for p in ARTIST_PUNCT_RE.split(alias))
+    c_single = any(len(p) == 1 and p.isalpha() for p in ARTIST_PUNCT_RE.split(canon))
+    return (a_single != c_single) and canon_cnt < alias_cnt * 5
+
+
+def _mine_from_punct_variants(
+    db_config: dict | None,
+    global_counts: dict[str, int],
+    canonical_targets: set[str],
+    known_general: set[str],
+    *,
+    min_norm_len: int = 7,
+) -> list[tuple[str, str, str, int, float]]:
+    """Pass 6: Matches underscore/hyphen-only artist variants using authoritative booru backing."""
+    print("\n[*] Pass 6: Mining underscore/hyphen artist variants (source-verified)...")
+    canon_by_norm: dict[str, set[str]] = defaultdict(set)
+    for c_slug in canonical_targets:
+        if "(" in c_slug or ")" in c_slug or c_slug in known_general:
+            continue
+        norm = ARTIST_PUNCT_RE.sub("", c_slug)
+        if len(norm) >= min_norm_len:
+            canon_by_norm[norm].add(c_slug)
+
+    db_by_norm: dict[str, list[str]] = defaultdict(list)
+    for slug in global_counts:
+        if "(" in slug or ")" in slug or slug in known_general:
+            continue
+        norm = ARTIST_PUNCT_RE.sub("", slug)
+        if len(norm) >= min_norm_len:
+            db_by_norm[norm].append(slug)
+
+    # Collect only slugs involved in multi-variant groups on the board for a fast SQL lookup
+    candidate_slugs: set[str] = set()
+    active_groups: list[tuple[list[str], set[str]]] = []
+    skipped_ambiguous = 0
+    for norm, slugs in db_by_norm.items():
+        if len(slugs) < 2:
+            continue
+        known_canons = canon_by_norm.get(norm, set())
+        if len(known_canons) >= 2:
+            skipped_ambiguous += 1
+            continue
+        active_groups.append((slugs, known_canons))
+        candidate_slugs.update(slugs)
+
+    auth_counts = _fetch_candidate_auth_counts(db_config, candidate_slugs)
+
+    discovered: list[tuple[str, str, str, int, float]] = []
+    skipped_guarded = 0
+
+    for slugs, known_canons in active_groups:
+        if len(known_canons) == 1:
+            canon = next(iter(known_canons))
+            if canon not in global_counts:
+                skipped_guarded += 1
+                continue
+            canon_cnt = global_counts[canon]
+            canon_auth = auth_counts.get(canon, 0)
+            if canon_auth < 5:
+                skipped_guarded += 1
+                continue
+
+            for alias in slugs:
+                if alias == canon or alias in canonical_targets:
+                    continue
+                alias_cnt = global_counts[alias]
+                alias_auth = auth_counts.get(alias, 0)
+                if _is_stylized_split(alias, canon, alias_cnt, canon_cnt):
+                    skipped_guarded += 1
+                    continue
+
+                alias_noisy_only = alias_auth <= 2 or (alias_auth / max(1, alias_cnt)) <= 0.10
+                canon_dominates = canon_cnt >= alias_cnt * 5 and canon_auth >= alias_auth * 5
+                if (alias_noisy_only and canon_auth >= alias_auth * 5) or canon_dominates:
+                    conf = 0.95 if alias_noisy_only else 0.90
+                    discovered.append((alias, canon, "punct_variant", alias_cnt, conf))
+                else:
+                    skipped_guarded += 1
+            continue
+
+        # Neither variant is in artists.db: require strong authoritative dominance (>= 5x)
+        best_canon = max(
+            slugs,
+            key=lambda s: (auth_counts.get(s, 0), global_counts.get(s, 0), s),
+        )
+        best_cnt = global_counts[best_canon]
+        best_auth = auth_counts.get(best_canon, 0)
+        if best_auth < 10:
+            skipped_guarded += 1
+            continue
+
+        for alias in slugs:
+            if alias == best_canon:
+                continue
+            alias_cnt = global_counts[alias]
+            alias_auth = auth_counts.get(alias, 0)
+            if _is_stylized_split(alias, best_canon, alias_cnt, best_cnt):
+                skipped_guarded += 1
+                continue
+            alias_noisy_only = alias_auth <= 2 or (alias_auth / max(1, alias_cnt)) <= 0.10
+            if best_cnt >= alias_cnt * 5 and (alias_noisy_only or best_auth >= alias_auth * 5):
+                discovered.append((alias, best_canon, "punct_variant", alias_cnt, 0.85))
+            else:
+                skipped_guarded += 1
+
+    print(
+        f"  -> Found {len(discovered):,} source-verified punctuation alias(es) "
+        f"(skipped {skipped_ambiguous:,} ambiguous, {skipped_guarded:,} guarded)."
+    )
+    return discovered
+
+
 def _resolve_chain(alias: str, mapping: dict[str, str]) -> str:
     """Resolves transitive alias chains while breaking cycles safely."""
     seen = {alias}
@@ -1072,6 +1246,7 @@ def run_mine_artists(args) -> None:
     creator_artists: dict[str, Counter[str]] = {}
     artist_sample_urls: dict[str, tuple[str, str]] = {}
     db_artist_slugs: set[str] | None = None
+    db_config: dict | None = None
 
     if getattr(args, "spath", None):
         db_config = get_shimmie_db_credentials(args.spath)
@@ -1186,6 +1361,16 @@ def run_mine_artists(args) -> None:
                     )
                 )
 
+    if global_counts and not getattr(args, "skip_punct", False):
+        all_candidates.extend(
+            _mine_from_punct_variants(
+                db_config,
+                global_counts,
+                canonical_targets,
+                known_general,
+            )
+        )
+
     # Deduplicate candidates by alias (official Danbooru aliases take top priority)
     source_rank = {
         "danbooru_tag_alias": 5,
@@ -1196,6 +1381,7 @@ def run_mine_artists(args) -> None:
         "wiki_url_pivot": 2,
         "wiki_other_names": 1,
         "merged_cooccurrence": 1,
+        "punct_variant": 1,
     }
     best_by_alias: dict[str, tuple[str, str, str, int, float]] = {}
 
@@ -1244,15 +1430,17 @@ def run_mine_artists(args) -> None:
         if resolved != alias:
             flattened.append((alias, resolved, src, samples, conf))
 
-    out_csv = Path(
-        getattr(args, "out", None)
-        or ("mined_artists_dry_run.csv" if dry_run else "mined_artists.csv")
+    out_csv = resolve_log_path(
+        getattr(args, "out", None),
+        "mined_artists_dry_run.csv" if dry_run else "mined_artists.csv",
     )
     with out_csv.open("w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["Alias", "Canonical", "Source", "Samples", "Confidence"])
+        writer.writerow(["Alias", "Canonical", "Source", "Samples", "Canon_Posts", "Confidence"])
         for alias, canon, src, samples, conf in flattened:
-            writer.writerow([alias, canon, src, samples, f"{conf:.4f}"])
+            writer.writerow(
+                [alias, canon, src, samples, global_counts.get(canon, 0), f"{conf:.4f}"]
+            )
 
     print(f"\n[INFO] Candidate review CSV written to {out_csv.resolve()}")
     print(f"       Accepted: {len(flattened):,} | Skipped existing: {skipped_existing:,}")

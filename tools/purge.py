@@ -284,19 +284,66 @@ def _execute_purge(
     )
 
 
+def _build_tag_purge_config(raw_tag_arg: str, blacklist_path: Path) -> BlacklistConfig:
+    """Builds a BlacklistConfig from comma-separated --tag rules, inheriting whitelist/ignore."""
+    cfg = BlacklistConfig()
+    if blacklist_path.is_file():
+        try:
+            file_cfg = load_blacklist(blacklist_path)
+            cfg.preserve_tags = set(file_cfg.preserve_tags)
+            cfg.ignore_tags = set(file_cfg.ignore_tags)
+        except ValueError as e:
+            print(f"[WARNING] Ignoring invalid blacklist file while using --tag: {e}")
+
+    for raw_rule in raw_tag_arg.split(","):
+        clean_rule = raw_rule.strip().lower()
+        if not clean_rule:
+            continue
+        pos_tags: list[str] = []
+        neg_tags: list[str] = []
+        for token in clean_rule.split():
+            if token.startswith("-"):
+                if token[1:]:
+                    neg_tags.append(token[1:])
+            else:
+                pos_tags.append(token)
+                cfg.prefilter_tags.add(token)
+        if not pos_tags:
+            raise ValueError(
+                f"Invalid --tag rule '{clean_rule}': must include at least one positive tag."
+            )
+        cfg.rules.append({"pos": pos_tags, "neg": neg_tags, "raw": clean_rule})
+
+    if not cfg.rules:
+        raise ValueError("No valid rules supplied to --tag.")
+    return cfg
+
+
 def purge_images(args) -> None:
     """Main CLI entry point for purge."""
     blacklist_path = Path(args.blacklist)
     if not blacklist_path.is_file() and args.blacklist == "blacklist.txt":
         blacklist_path = ROOT_DIR / "blacklist.txt"
+
+    raw_tag_arg = (getattr(args, "tag", "") or "").strip()
+    ignore_whitelist = bool(getattr(args, "ignore_whitelist", False))
+
     try:
-        blacklist_cfg = load_blacklist(blacklist_path)
+        if raw_tag_arg:
+            blacklist_cfg = _build_tag_purge_config(raw_tag_arg, blacklist_path)
+        else:
+            blacklist_cfg = load_blacklist(blacklist_path)
     except (FileNotFoundError, ValueError) as e:
         print(f"[ERROR] {e}")
         return
 
+    if ignore_whitelist:
+        blacklist_cfg.preserve_tags.clear()
+
+    wl_note = " (whitelist disabled)" if ignore_whitelist else ""
     print(
-        f"[INFO] Loaded {len(blacklist_cfg.rules):,} rules and {len(blacklist_cfg.preserve_tags):,} global preservation tags. Hunting..."
+        f"[INFO] Loaded {len(blacklist_cfg.rules):,} rules and "
+        f"{len(blacklist_cfg.preserve_tags):,} global preservation tags{wl_note}. Hunting..."
     )
 
     db_config = get_shimmie_db_credentials(args.spath)

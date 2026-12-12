@@ -332,11 +332,30 @@ def _add_curate_db_parser(subparsers) -> None:
     )
     parser.add_argument("--spath", required=True, help="Path to your Shimmie2 web root")
     parser.add_argument(
+        "--user",
+        default=None,
+        help="Shimmie2 username for tag/source history entries (Defaults to config user)",
+    )
+    parser.add_argument(
         "--use-map",
         dest="use_map_csv",
         help="Override tagmap path (Defaults to database/tagmap.db)",
     )
     parser.add_argument("--target-tag", help="Only curate images containing this specific tag")
+    parser.add_argument(
+        "--rewrites-only",
+        action="store_true",
+        help="Fast mode: only scan posts carrying tags that rewrite or drop (ideal after mine-artists/tagmap edits)",
+    )
+    parser.add_argument(
+        "--log",
+        help="Output dry-run log path (Defaults to curate_db_dry_run.log)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview tag/source/rating rewrites and write log without modifying PostgreSQL",
+    )
 
 
 def _add_fix_map_parser(subparsers) -> None:
@@ -360,6 +379,11 @@ def _add_fix_map_parser(subparsers) -> None:
     parser.add_argument(
         "--spath",
         help="Optional path to Shimmie2 root to cross-check live DB tags and revert poisoned tags",
+    )
+    parser.add_argument(
+        "--strip-drops",
+        action="store_true",
+        help="Remove all _DROP_ rules from tagmap.db (relying on source_resolver.py for junk prefixes)",
     )
     parser.add_argument(
         "--revert",
@@ -497,6 +521,16 @@ def _add_purge_parser(subparsers) -> None:
         help="Path to your blacklist file (Default: blacklist.txt)",
     )
     parser.add_argument(
+        "--tag",
+        default="",
+        help='Comma-separated inline purge rule(s) instead of blacklist rules (e.g., "triage:downscale")',
+    )
+    parser.add_argument(
+        "--ignore-whitelist",
+        action="store_true",
+        help="Ignore #//whitelist: preservation tags for this purge run",
+    )
+    parser.add_argument(
         "--dry-run", action="store_true", help="Generate a report without deleting anything"
     )
 
@@ -520,7 +554,12 @@ def _add_repair_db_parser(subparsers) -> None:
     parser.add_argument(
         "--steps",
         default="",
-        help='Comma-separated steps to run (Default: all = "pixiv-sources,sparse-ratings,counts,staging-state,posts-cache")',
+        help='Comma-separated steps to run (Default: all = "pixiv-sources,sparse-ratings,counts,lint-tags,prune-caches,staging-state,posts-cache")',
+    )
+    parser.add_argument(
+        "--lint-trust-earliest",
+        action="store_true",
+        help="One-time opt-in for lint-tags: resolve censor conflicts using the earliest unambiguous tag_histories entry",
     )
     parser.add_argument(
         "--smax",
@@ -573,6 +612,22 @@ def _add_sync_pools_parser(subparsers) -> None:
     )
     parser.add_argument(
         "--desc", action="store_true", help="Order newest-first instead of oldest-first"
+    )
+    parser.add_argument(
+        "--prune-empty",
+        action="store_true",
+        help="Delete 0-post pools and report existing pools whose artist prefix no longer matches an active artist:* tag",
+    )
+    parser.add_argument(
+        "--from-sources",
+        action="store_true",
+        help="Build/update multi-page Pixiv artwork pools directly from PostgreSQL images.source",
+    )
+    parser.add_argument(
+        "--min-pages",
+        type=int,
+        default=2,
+        help="Minimum page count required for --from-sources multi-page pools (Default: 2)",
     )
     parser.add_argument(
         "--dry-run",
@@ -936,6 +991,11 @@ def _add_dedup_db_parser(subparsers) -> None:
         help="Minimum pixel area ratio (large / small) to flag as downscale (Default: 1.25)",
     )
     parser.add_argument(
+        "--include-same-res",
+        action="store_true",
+        help="Also match exact same-resolution re-encodes (keeps PNG > lossless WebP > larger filesize)",
+    )
+    parser.add_argument(
         "--max-mae",
         type=float,
         default=1.5,
@@ -1212,6 +1272,412 @@ def _add_update_ratings_parser(subparsers) -> None:
     parser.add_argument("-s", "--smax", type=int, default=50, help="Max safe rating (Default: 50)")
 
 
+def _add_add_rule_parser(subparsers) -> None:
+    """Adds the add-rule command."""
+    parser = subparsers.add_parser(
+        "add-rule",
+        help="Add a single artist alias (artists.db) or tag mapping (tagmap.db) and optionally apply it live",
+        formatter_class=ColorHelpFormatter,
+    )
+    parser.add_argument(
+        "source_tag", help="Alias or old tag to rewrite (e.g., kanabun305 or old_tag)"
+    )
+    parser.add_argument(
+        "target_tag",
+        help='Canonical target tag(s) or "_DROP_" (e.g., kanabun or "series:foo series:bar")',
+    )
+    parser.add_argument(
+        "--artist",
+        action="store_true",
+        help="Write to database/artists.db instead of database/tagmap.db (auto-set if both args start with artist:)",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Immediately run targeted curate-db on matching posts in PostgreSQL",
+    )
+    parser.add_argument("--spath", help="Path to Shimmie2 root (required with --apply)")
+    parser.add_argument(
+        "--user",
+        default=None,
+        help="Shimmie2 username for history entries when --apply is set",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Bypass safety checks (e.g. mapping a known general tag)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview changes without modifying SQLite or PostgreSQL",
+    )
+
+
+def _add_status_parser(subparsers) -> None:
+    """Adds the status command."""
+    parser = subparsers.add_parser(
+        "status",
+        help="Print a fast read-only health dashboard for PostgreSQL, SQLite caches, and staging batches",
+        formatter_class=ColorHelpFormatter,
+    )
+    parser.add_argument(
+        "--spath",
+        help="Path to Shimmie2 root (optional; omit to inspect local SQLite databases only)",
+    )
+
+
+def _add_regen_thumbs_parser(subparsers) -> None:
+    """Adds the regen-thumbs command."""
+    parser = subparsers.add_parser(
+        "regen-thumbs",
+        help="Rebuild unreadable, 0-byte, or missing Shimmie2 thumbnails from data/images",
+        formatter_class=ColorHelpFormatter,
+    )
+    parser.add_argument("--spath", required=True, help="Path to Shimmie2 root")
+    parser.add_argument("--thumbs", help="Path to thumbnails (Defaults to spath/data/thumbs)")
+    parser.add_argument(
+        "--target-tag",
+        default="",
+        help="Rebuild thumbnails for posts carrying this tag (Default: triage:unreadable_thumb unless --scan-missing)",
+    )
+    parser.add_argument(
+        "--scan-missing",
+        action="store_true",
+        help="Scan all live PostgreSQL posts for missing or 0-byte thumbnails on disk",
+    )
+    parser.add_argument(
+        "--verify-decode",
+        action="store_true",
+        help="With --scan-missing, also test-open existing thumbnails to detect corrupt files",
+    )
+    parser.add_argument(
+        "--keep-tag",
+        action="store_true",
+        help="Keep triage:unreadable_thumb on repaired posts instead of clearing it",
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=max(1, (os.cpu_count() or 1) // 2),
+        help="Thread count for parallel thumbnail regeneration",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="Maximum thumbnails to process (Default: 0 = unlimited)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report broken/missing thumbnails without rewriting files or clearing tags",
+    )
+
+
+def _add_verify_disk_parser(subparsers) -> None:
+    """Adds the verify-disk command."""
+    parser = subparsers.add_parser(
+        "verify-disk",
+        help="Reconcile data/images and data/thumbs against PostgreSQL (missing, 0-byte, and orphan files)",
+        formatter_class=ColorHelpFormatter,
+    )
+    parser.add_argument("--spath", required=True, help="Path to Shimmie2 root")
+    parser.add_argument(
+        "--images", help="Override images directory (Defaults to spath/data/images)"
+    )
+    parser.add_argument(
+        "--thumbs", help="Override thumbs directory (Defaults to spath/data/thumbs)"
+    )
+    parser.add_argument(
+        "--skip-thumbs",
+        action="store_true",
+        help="Only verify data/images and skip data/thumbs",
+    )
+    parser.add_argument(
+        "--delete-orphans",
+        action="store_true",
+        help="Prompt and permanently unlink verified 32-hex orphan files absent from PostgreSQL",
+    )
+    parser.add_argument(
+        "--log",
+        default=None,
+        help="Output report path (Defaults to logs/verify_disk.log)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Write report without deleting anything (overrides --delete-orphans)",
+    )
+
+
+def _parse_simple_toml(text: str) -> dict[str, dict[str, object]]:
+    """Minimal Python 3.10 fallback parser for flat [section] key = value TOML config files."""
+    data: dict[str, dict[str, object]] = {}
+    section = "defaults"
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().strip("\"'")
+            data.setdefault(section, {})
+            continue
+        if "=" not in line:
+            continue
+        key, val_raw = line.split("=", 1)
+        key = key.strip().strip("\"'")
+        val_raw = val_raw.strip()
+        if not val_raw:
+            continue
+        if val_raw[0] in {"'", '"'}:
+            quote = val_raw[0]
+            end_q = val_raw.find(quote, 1)
+            val: object = val_raw[1:end_q] if end_q != -1 else val_raw.strip(quote)
+        else:
+            val_clean = val_raw.split("#", 1)[0].strip()
+            low = val_clean.lower()
+            if low == "true":
+                val = True
+            elif low == "false":
+                val = False
+            else:
+                try:
+                    val = float(val_clean) if "." in val_clean else int(val_clean)
+                except ValueError:
+                    val = val_clean
+        data.setdefault(section, {})[key] = val
+    return data
+
+
+def _resolve_config_path(argv: list[str]) -> Path | None:
+    """Locates shimmie_tools.toml via --config, SHIMMIE_CONFIG, or repo root."""
+    for idx, tok in enumerate(argv):
+        if tok == "--config" and idx + 1 < len(argv):
+            return Path(argv[idx + 1]).expanduser()
+        if tok.startswith("--config="):
+            return Path(tok.split("=", 1)[1]).expanduser()
+    if env_cfg := os.environ.get("SHIMMIE_CONFIG", "").strip():
+        return Path(env_cfg).expanduser()
+    default_cfg = Path(__file__).resolve().parent / "shimmie_tools.toml"
+    return default_cfg if default_cfg.is_file() else None
+
+
+def _load_toml_config(cfg_path: Path | None) -> dict[str, dict[str, object]]:
+    """Loads shimmie_tools.toml using stdlib tomllib (3.11+) or the 3.10 fallback parser."""
+    if cfg_path is None or not cfg_path.is_file():
+        return {}
+    raw_text = cfg_path.read_text(encoding="utf-8")
+    try:
+        import tomllib  # type: ignore[import-not-found]
+
+        loaded = tomllib.loads(raw_text)
+        return {str(k): v for k, v in loaded.items() if isinstance(v, dict)}
+    except ImportError:
+        return _parse_simple_toml(raw_text)
+
+
+def _apply_toml_defaults(subparsers, config_data: dict[str, dict[str, object]]) -> None:
+    """Applies [defaults] and [<command>] settings from shimmie_tools.toml to argparse subparsers."""
+    if not config_data:
+        return
+    global_defaults = config_data.get("defaults", {})
+    for cmd_name, subparser in subparsers.choices.items():
+        merged: dict[str, object] = {}
+        for section in (
+            global_defaults,
+            config_data.get(cmd_name, {}),
+            config_data.get(cmd_name.replace("-", "_"), {}),
+        ):
+            for k, v in section.items():
+                merged[k.strip().replace("-", "_")] = v
+        if not merged:
+            continue
+        for action in subparser._actions:
+            if action.dest == "help" or action.dest not in merged:
+                continue
+            val = merged[action.dest]
+            action.default = val
+            if action.required and val not in (None, ""):
+                action.required = False
+
+
+def _add_mine_characters_parser(subparsers) -> None:
+    """Adds the mine-characters command."""
+    parser = subparsers.add_parser(
+        "mine-characters",
+        help="Sync Danbooru character/series aliases and character->series implications into characters.db & tagmap.db",
+        formatter_class=ColorHelpFormatter,
+    )
+    parser.add_argument(
+        "--spath",
+        help="Path to Shimmie2 root (filters tagmap.db aliases to active DB tags unless --all-danbooru)",
+    )
+    parser.add_argument(
+        "--all-danbooru",
+        action="store_true",
+        help="Import all active Danbooru character/series aliases into tagmap.db instead of only DB matches",
+    )
+    parser.add_argument(
+        "--skip-aliases",
+        action="store_true",
+        help="Skip syncing character & series aliases into tagmap.db",
+    )
+    parser.add_argument(
+        "--skip-implications",
+        action="store_true",
+        help="Skip syncing character->series implications into characters.db",
+    )
+    parser.add_argument(
+        "--include-series-implications",
+        action="store_true",
+        help="Also import series->series parent implications into tagmap.db (e.g., series:child -> series:child series:parent)",
+    )
+    parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Force a fresh re-sync from Danbooru API into database/danbooru_wiki_cache.db",
+    )
+    parser.add_argument(
+        "--api-delay",
+        type=float,
+        default=0.35,
+        help="Seconds to pause between Danbooru API requests (Default: 0.35)",
+    )
+    parser.add_argument(
+        "--danbooru-user", default=None, help="Optional Danbooru username (or DANBOORU_USER env)"
+    )
+    parser.add_argument(
+        "--danbooru-key", default=None, help="Optional Danbooru API key (or DANBOORU_API_KEY env)"
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow updating existing rows in characters.db (unions series) and tagmap.db",
+    )
+    parser.add_argument(
+        "-o", "--out", help="Output review CSV path (Defaults to mined_characters.csv)"
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Write mined_characters_dry_run.csv without modifying characters.db or tagmap.db",
+    )
+
+
+def _add_export_posts_parser(subparsers) -> None:
+    """Adds the export-posts command."""
+    parser = subparsers.add_parser(
+        "export-posts",
+        help="Export filtered posts from data/images with curated .txt sidecars (symlink, hardlink, or copy)",
+        formatter_class=ColorHelpFormatter,
+    )
+    parser.add_argument("--spath", required=True, help="Path to Shimmie2 root")
+    parser.add_argument("--out", required=True, help="Destination export directory")
+    parser.add_argument(
+        "--tags",
+        default="",
+        help='Comma-separated required tags (AND logic, e.g., "solo,highres")',
+    )
+    parser.add_argument(
+        "--any-tags",
+        default="",
+        help="Comma-separated optional tags (OR logic; post must match at least one)",
+    )
+    parser.add_argument(
+        "--exclude-tags",
+        default="",
+        help='Comma-separated tags to exclude (e.g., "comic,monochrome,triage:fluff")',
+    )
+    parser.add_argument(
+        "--artists",
+        default="",
+        help="Comma-separated artist slugs to include (auto-prefixed artist: and canonicalized via artists.db)",
+    )
+    parser.add_argument(
+        "--artists-file",
+        help="Text file listing artist slugs (one per line; # comments ignored)",
+    )
+    parser.add_argument(
+        "--ratings",
+        default="",
+        help='Comma-separated allowed ratings (e.g., "s,q" or "s,q,e"; Default: all)',
+    )
+    parser.add_argument("--min-width", type=int, default=0, help="Minimum image width in pixels")
+    parser.add_argument("--min-height", type=int, default=0, help="Minimum image height in pixels")
+    parser.add_argument(
+        "--min-long-side", type=int, default=0, help="Minimum longest side in pixels"
+    )
+    parser.add_argument(
+        "--min-pixels", type=int, default=0, help="Minimum total pixel area (width * height)"
+    )
+    parser.add_argument(
+        "--include-videos",
+        action="store_true",
+        help="Include video/GIF posts (excluded by default)",
+    )
+    parser.add_argument(
+        "--max-per-artist",
+        type=int,
+        default=0,
+        help="Cap exported posts per artist (Default: 0 = unlimited; keeps highest resolution unless --shuffle)",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="Global maximum posts to export (Default: 0 = unlimited)",
+    )
+    parser.add_argument(
+        "--shuffle",
+        action="store_true",
+        help="Randomize post order before applying --max-per-artist / --limit",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed used with --shuffle (Default: 42)",
+    )
+    parser.add_argument(
+        "--link-mode",
+        choices=["symlink", "hardlink", "copy"],
+        default="symlink",
+        help="How to place exported media in --out (Default: symlink)",
+    )
+    parser.add_argument(
+        "--layout",
+        choices=["flat", "by-artist"],
+        default="flat",
+        help="Output folder structure: flat or <out>/<artist>/ (Default: flat)",
+    )
+    parser.add_argument(
+        "--no-sidecars",
+        action="store_true",
+        help="Skip writing .txt sidecar files",
+    )
+    parser.add_argument(
+        "--raw-tags",
+        action="store_true",
+        help="Keep booru:/source:/triage:/tagai:/site: and tagme tags in exported .txt sidecars",
+    )
+    parser.add_argument(
+        "--strip-namespaces",
+        action="store_true",
+        help="Strip artist:/character:/series:/meta:/language: prefixes in exported .txt sidecars",
+    )
+    parser.add_argument(
+        "--replace-underscores",
+        action="store_true",
+        help="Replace underscores with spaces in exported .txt sidecars",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print match counts, artist breakdown, and size estimate without writing files",
+    )
+
+
 def _generate_completion_script(shell: str, subparsers) -> str:
     """Generates a native bash or zsh tab-completion script for shimmie_tool.py."""
     commands = sorted(subparsers.choices.keys())
@@ -1234,7 +1700,7 @@ def _generate_completion_script(shell: str, subparsers) -> str:
             '\tlocal cur="${words[CURRENT]}"\n'
             '\tlocal prev="${words[CURRENT-1]}"\n'
             "\tif (( CURRENT == 2 )); then\n"
-            f"\t\tcompadd -- {cmd_str} --help --help-all --completion\n"
+            f"\t\tcompadd -- {cmd_str} --help --help-all --config --log-dir --completion\n"
             "\t\treturn\n"
             "\tfi\n"
             '\tif [[ "$prev" == "--model" ]]; then\n'
@@ -1261,7 +1727,7 @@ def _generate_completion_script(shell: str, subparsers) -> str:
         '\tprev="${COMP_WORDS[COMP_CWORD-1]}"\n'
         '\tcmd="${COMP_WORDS[1]}"\n'
         "\tif [[ ${COMP_CWORD} -eq 1 ]]; then\n"
-        f'\t\tCOMPREPLY=( $(compgen -W "{cmd_str} --help --help-all --completion" -- "${{cur}}") )\n'
+        f'\t\tCOMPREPLY=( $(compgen -W "{cmd_str} --help --help-all --config --log-dir --completion" -- "${{cur}}") )\n'
         "\t\treturn 0\n"
         "\tfi\n"
         '\tif [[ "${prev}" == "--model" ]]; then\n'
@@ -1291,6 +1757,14 @@ def setup_parser():
         "--help-all", action="store_true", help="Show full help for all commands and exit"
     )
     parser.add_argument(
+        "--config",
+        help="Path to TOML defaults file (Defaults to ./shimmie_tools.toml if present)",
+    )
+    parser.add_argument(
+        "--log-dir",
+        help="Default output directory for command logs and review CSVs (Defaults to ./logs)",
+    )
+    parser.add_argument(
         "--completion",
         choices=["bash", "zsh"],
         help="Print shell tab-completion script for bash or zsh and exit",
@@ -1299,6 +1773,7 @@ def setup_parser():
     subparsers = parser.add_subparsers(dest="command", title="Available Commands", metavar="")
 
     parser_csv = _add_csv_parser(subparsers)
+    _add_add_rule_parser(subparsers)
     _add_audit_ratings_parser(subparsers)
     _add_auto_tag_parser(subparsers)
     _add_cleanup_paid_parser(subparsers)
@@ -1309,15 +1784,25 @@ def setup_parser():
     _add_import_csv_parser(subparsers)
     _add_prep_paid_parser(subparsers)
     _add_purge_parser(subparsers)
+    _add_regen_thumbs_parser(subparsers)
     _add_repair_db_parser(subparsers)
+    _add_status_parser(subparsers)
+    _add_verify_disk_parser(subparsers)
     _add_sync_pools_parser(subparsers)
     _add_tag_dump_parser(subparsers)
     _add_triage_parser(subparsers)
     _add_dedup_db_parser(subparsers)
     _add_mine_artists_parser(subparsers)
     _add_triage_db_parser(subparsers)
+    _add_export_posts_parser(subparsers)
+    _add_mine_characters_parser(subparsers)
     _add_update_tags_parser(subparsers)
     _add_update_ratings_parser(subparsers)
+
+    config_data = _load_toml_config(_resolve_config_path(sys.argv[1:]))
+    _apply_toml_defaults(subparsers, config_data)
+    if cfg_log_dir := config_data.get("defaults", {}).get("log_dir"):
+        parser.set_defaults(log_dir=str(cfg_log_dir))
 
     try:
         import argcomplete  # type: ignore[import-untyped]
@@ -1331,6 +1816,11 @@ def setup_parser():
 
 def _dispatch(args, parser_csv) -> None:
     """Lazily imports and runs the selected tool command."""
+    if custom_log_dir := getattr(args, "log_dir", None):
+        from functions.common import set_log_dir
+
+        set_log_dir(custom_log_dir)
+
     xattr_rw = bool(getattr(args, "xattr", False))
     xattr_ro = bool(getattr(args, "xattr_read", False))
     if xattr_rw or xattr_ro:
@@ -1439,6 +1929,30 @@ def _dispatch(args, parser_csv) -> None:
         from tools import cleanup_paid
 
         cleanup_paid.run_cleanup_paid(args)
+    elif args.command == "add-rule":
+        from tools import add_rule
+
+        add_rule.run_add_rule(args)
+    elif args.command == "status":
+        from tools import status
+
+        status.run_status(args)
+    elif args.command == "regen-thumbs":
+        from tools import regen_thumbs
+
+        regen_thumbs.run_regen_thumbs(args)
+    elif args.command == "verify-disk":
+        from tools import verify_disk
+
+        verify_disk.run_verify_disk(args)
+    elif args.command == "mine-characters":
+        from tools import mine_characters
+
+        mine_characters.run_mine_characters(args)
+    elif args.command == "export-posts":
+        from tools import export_posts
+
+        export_posts.run_export_posts(args)
 
 
 def _ensure_venv() -> None:

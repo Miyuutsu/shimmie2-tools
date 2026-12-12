@@ -13,7 +13,7 @@ import psycopg2.extras
 import tqdm
 from PIL import Image, ImageFilter
 
-from functions.common import DB_DIR, VIDEO_EXTS
+from functions.common import DB_DIR, VIDEO_EXTS, resolve_log_path
 from functions.db_cache import (
     ensure_tags_in_db,
     get_shimmie_db_credentials,
@@ -236,6 +236,24 @@ def _index_db_dhashes(
     return newly_indexed
 
 
+def _load_image_quality_map(pg_conn) -> dict[int, tuple[int, int]]:
+    """Loads {image_id: (format_tier, filesize)} from PostgreSQL for same-res master selection."""
+    quality_map: dict[int, tuple[int, int]] = {}
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            "SELECT id, LOWER(COALESCE(ext, '')), COALESCE(lossless, FALSE), COALESCE(filesize, 0) FROM images"
+        )
+        for iid, ext, lossless, fsize in cur.fetchall():
+            if ext == "png":
+                tier = 3
+            elif lossless:
+                tier = 2
+            else:
+                tier = 1
+            quality_map[int(iid)] = (tier, int(fsize or 0))
+    return quality_map
+
+
 def _match_bucket_downscales(
     entries: list[tuple[int, int, int, int, float]],
     artist_label: str,
@@ -244,8 +262,11 @@ def _match_bucket_downscales(
     max_ratio_diff: float,
     band_specs: list[tuple[int, int]],
     found_pairs: dict[int, tuple[int, int, int, int, int, int, str]],
+    *,
+    include_same_res: bool = False,
+    quality_map: dict[int, tuple[int, int]] | None = None,
 ) -> None:
-    """Matches downscaled duplicates within a single artist/global bucket using exact-recall banding."""
+    """Matches downscaled (and optionally same-res re-encoded) duplicates within one bucket."""
     # Filter out nearly solid/uniform images whose dHashes trivially collide
     valid = [e for e in entries if 4 <= e[3].bit_count() <= 60]
     n = len(valid)
@@ -267,12 +288,28 @@ def _match_bucket_downscales(
         elif area_a >= area_b * min_area_ratio:
             small_id, sw, sh = id_b, w_b, h_b
             master_id, mw, mh = id_a, w_a, h_a
+        elif include_same_res and w_a == w_b and h_a == h_b:
+            q_a = quality_map.get(id_a, (1, 0)) if quality_map else (1, 0)
+            q_b = quality_map.get(id_b, (1, 0)) if quality_map else (1, 0)
+            if (*q_b, -id_b) > (*q_a, -id_a):
+                small_id, sw, sh = id_a, w_a, h_a
+                master_id, mw, mh = id_b, w_b, h_b
+            else:
+                small_id, sw, sh = id_b, w_b, h_b
+                master_id, mw, mh = id_a, w_a, h_a
         else:
             return
 
+        q_new = quality_map.get(master_id, (1, 0)) if quality_map else (1, 0)
         prev = found_pairs.get(small_id)
-        if prev is None or (mw * mh, -dist, -master_id) > (
+        if prev is None:
+            found_pairs[small_id] = (master_id, sw, sh, mw, mh, dist, artist_label)
+            return
+
+        q_prev = quality_map.get(prev[0], (1, 0)) if quality_map else (1, 0)
+        if (mw * mh, *q_new, -dist, -master_id) > (
             prev[3] * prev[4],
+            *q_prev,
             -prev[5],
             -prev[0],
         ):
@@ -329,19 +366,26 @@ def _find_downscales(
     dhash_conn: sqlite3.Connection,
     args,
 ) -> dict[int, tuple[int, int, int, int, int, int, str]]:
-    """Pass 2: Detects downscaled copies per artist (or globally with --global-scan)."""
+    """Pass 2: Detects downscaled (and optionally same-res) copies per artist or globally."""
     max_hamming = max(0, int(getattr(args, "max_hamming", 1)))
     min_area_ratio = float(getattr(args, "min_area_ratio", 1.25))
     max_ratio_diff = float(getattr(args, "max_ratio_diff", 0.025))
+    include_same_res = bool(getattr(args, "include_same_res", False))
     artist_filter = (getattr(args, "artist", "") or "").strip().lower()
     global_scan = bool(getattr(args, "global_scan", False))
     band_specs = _build_band_specs(max_hamming)
 
+    same_res_lbl = ", same-res=ON" if include_same_res else ""
     print(
         f"\n=== Pass 2: Matching Downscales "
-        f"(max_hamming={max_hamming}, min_area={min_area_ratio:.2f}x, "
+        f"(max_hamming={max_hamming}, min_area={min_area_ratio:.2f}x{same_res_lbl}, "
         f"scope={'GLOBAL' if global_scan else (f'artist:{artist_filter}' if artist_filter else 'per-artist')}) ==="
     )
+
+    quality_map: dict[int, tuple[int, int]] | None = None
+    if include_same_res:
+        print("  -> Loading format/filesize metadata from PostgreSQL for same-res ranking...")
+        quality_map = _load_image_quality_map(pg_conn)
 
     print("  -> Loading dHash index into memory...")
     dhash_map: dict[int, tuple[int, int, int, float]] = {}
@@ -358,7 +402,11 @@ def _find_downscales(
     found_pairs: dict[int, tuple[int, int, int, int, int, int, str]] = {}
 
     if global_scan:
-        all_entries = [(iid, w, h, dh, ar) for iid, (w, h, dh, ar) in dhash_map.items()]
+        all_entries = [
+            (iid, w, h, dh, ar)
+            for iid, (w, h, dh, ar) in dhash_map.items()
+            if quality_map is None or iid in quality_map
+        ]
         _match_bucket_downscales(
             all_entries,
             "global",
@@ -367,6 +415,8 @@ def _find_downscales(
             max_ratio_diff,
             band_specs,
             found_pairs,
+            include_same_res=include_same_res,
+            quality_map=quality_map,
         )
     else:
         with pg_conn.cursor() as cur:
@@ -405,6 +455,8 @@ def _find_downscales(
                         max_ratio_diff,
                         band_specs,
                         found_pairs,
+                        include_same_res=include_same_res,
+                        quality_map=quality_map,
                     )
 
     # Resolve transitive chains (small -> mid -> master becomes small -> master)
@@ -418,7 +470,11 @@ def _find_downscales(
             curr_m, curr_mw, curr_mh = nxt_m, nxt_mw, nxt_mh
         resolved[small_id] = (curr_m, sw, sh, curr_mw, curr_mh, dist, artist)
 
-    print(f"  -> Identified {len(resolved):,} downscaled duplicate(s).")
+    same_res_cnt = sum(1 for _, sw, sh, mw, mh, _, _ in resolved.values() if sw == mw and sh == mh)
+    print(
+        f"  -> Identified {len(resolved):,} duplicate(s) "
+        f"({len(resolved) - same_res_cnt:,} downscale, {same_res_cnt:,} same-res)."
+    )
     return resolved
 
 
@@ -913,8 +969,9 @@ def run_dedup_db(args) -> None:
     index_only = bool(getattr(args, "index_only", False))
     skip_index = bool(getattr(args, "skip_index", False))
     merge_to_master = bool(getattr(args, "merge_to_master", False))
-    log_path = Path(
-        getattr(args, "log", None) or ("dedup_db_dry_run.log" if dry_run else "dedup_db.log")
+    log_path = resolve_log_path(
+        getattr(args, "log", None),
+        "dedup_db_dry_run.log" if dry_run else "dedup_db.log",
     )
 
     dhash_conn = _init_dhash_db(DHASH_INDEX_PATH)
@@ -948,10 +1005,32 @@ def run_dedup_db(args) -> None:
 
         mode_lbl = "DRY RUN" if dry_run else "LIVE APPLY"
 
+        same_res_meta: dict[int, tuple[str, int]] = {}
+        same_res_ids = {
+            iid
+            for sid, (mid, sw, sh, mw, mh, _, _) in pairs.items()
+            if sw == mw and sh == mh
+            for iid in (sid, mid)
+        }
+        if same_res_ids:
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id, LOWER(COALESCE(ext, '')), COALESCE(filesize, 0) FROM images WHERE id = ANY(%s)",
+                    (list(same_res_ids),),
+                )
+                for iid, ext, fsize in cur.fetchall():
+                    same_res_meta[int(iid)] = (str(ext), int(fsize or 0))
+
         with log_path.open("w", encoding="utf-8") as log_f:
+            same_res_total = sum(
+                1 for _, sw, sh, mw, mh, _, _ in pairs.values() if sw == mw and sh == mh
+            )
             log_f.write(f"=== SHIMMIE2 DEDUP-DB REPORT ({mode_lbl}) ===\n")
             log_f.write(f"Downscale Tag:  {downscale_tag}\n")
-            log_f.write(f"Matched Pairs:  {len(pairs):,}\n")
+            log_f.write(
+                f"Matched Pairs:  {len(pairs):,} "
+                f"(downscale={len(pairs) - same_res_total:,}, same_res={same_res_total:,})\n"
+            )
             log_f.write(f"Censor Guard:   {censor_rejected:,} rejected\n")
             if verify_rgb:
                 log_f.write(f"RGB Rejected:   {rgb_rejected:,}\n")
@@ -964,10 +1043,19 @@ def run_dedup_db(args) -> None:
                 if small_id in rgb_metrics:
                     mae, blk = rgb_metrics[small_id]
                     rgb_part = f" | mae={mae:.2f} | block={blk:.2f}"
-                log_f.write(
-                    f"[DOWNSCALE] small_id={small_id} ({sw}x{sh}) -> "
-                    f"master_id={master_id} ({mw}x{mh}) | dhash={dist}{rgb_part} | artist={artist}\n"
-                )
+                if sw == mw and sh == mh:
+                    s_ext, s_sz = same_res_meta.get(small_id, ("?", 0))
+                    m_ext, m_sz = same_res_meta.get(master_id, ("?", 0))
+                    log_f.write(
+                        f"[SAME_RES] small_id={small_id} ({sw}x{sh} {s_ext} {s_sz // 1024}KB) -> "
+                        f"master_id={master_id} ({mw}x{mh} {m_ext} {m_sz // 1024}KB) | "
+                        f"dhash={dist}{rgb_part} | artist={artist}\n"
+                    )
+                else:
+                    log_f.write(
+                        f"[DOWNSCALE] small_id={small_id} ({sw}x{sh}) -> "
+                        f"master_id={master_id} ({mw}x{mh}) | dhash={dist}{rgb_part} | artist={artist}\n"
+                    )
 
             if not dry_run and pairs:
                 dhash_conn.executemany(
