@@ -37,7 +37,7 @@ NO_GROUP_PARENT = {
 }
 
 _CONTEXT_CACHE: dict[str, "TagCurationContext"] = {}
-_NON_CONTENT_PREFIXES = ("tagai:", "booru:", "triage:", "source:", "rating:")
+_NON_CONTENT_PREFIXES = ("tagai:", "booru:", "triage:", "source:", "rating:", "imported_on:")
 _TAGME_PLACEHOLDERS = {"tagme", "artist:tagme", "character:tagme", "series:tagme"}
 
 
@@ -484,6 +484,7 @@ class TagCurationContext:
                     "language:",
                     "site:",
                     "studio:",
+                    "imported_on:",
                 )
             ):
                 results.append(raw_norm)
@@ -634,7 +635,7 @@ def apply_tag_curation(
     for tag in expanded_set:
         if tag.startswith("tagai:"):
             continue
-        if not tag.startswith(("booru:", "triage:", "source:", "rating:")):
+        if not tag.startswith(("booru:", "triage:", "source:", "rating:", "imported_on:")):
             real_bases.add(tag)
             if is_recognized_prefix(tag):
                 base_val = tag.split(":", 1)[1]

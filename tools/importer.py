@@ -280,7 +280,7 @@ def _clean_merged_tags(existing_tags: set[str], incoming_tags: list[str]) -> lis
     for t in combined:
         if t.startswith("tagai:"):
             continue
-        if not t.startswith(("booru:", "triage:", "source:", "rating:")):
+        if not t.startswith(("booru:", "triage:", "source:", "rating:", "imported_on:")):
             real_bases.add(t)
             if is_recognized_prefix(t):
                 base_val = t.split(":", 1)[1]

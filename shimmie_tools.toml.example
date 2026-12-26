@@ -16,6 +16,13 @@ min_long_side = 801
 # reso_protect = "800x600"
 xattr = true
 
+[triage-fluffy]
+dedup_downscales = true
+min_long_side = 801
+# reso_fluff = "1024x536,1200x630"
+# reso_protect = "800x600"
+xattr = true
+
 [triage-db]
 granular_tags = true
 min_long_side = 801
@@ -42,7 +49,10 @@ link_mode = "symlink"      # symlink | hardlink | copy
 layout = "flat"            # flat | by-artist
 
 [sync-booru]
-gelbooru_user_id = "YOUR_USER_ID"
-gelbooru_api_key = "YOUR_API_KEY"
-# danbooru_user = "..."
-# danbooru_key = "..."
+# gelbooru_user_id = ""
+# gelbooru_api_key = ""
+# danbooru_user = ""
+# danbooru_key = ""
+# sankaku_token = ""
+# api_delay = 0.3
+# chunk_size = 100

@@ -828,6 +828,147 @@ def _add_triage_parser(subparsers) -> None:
     _add_xattr_args(parser)
 
 
+def _add_triage_fluffy_parser(subparsers) -> None:
+    """Adds the triage-fluffy command."""
+    parser = subparsers.add_parser(
+        "triage-fluffy",
+        help="Loose multi-bucket triage into <path>-truefluff/<bucket>/ and <path>-fluff/<bucket>/",
+        formatter_class=ColorHelpFormatter,
+    )
+    parser.add_argument(
+        "--path", required=True, help="Path to target media directory (e.g., /path/to/twitter)"
+    )
+    parser.add_argument(
+        "--truefluff-dir",
+        help="Override deterministic hard-fluff root (Defaults to <path>-truefluff)",
+    )
+    parser.add_argument(
+        "--fluff-dir",
+        help="Override loose AI/tag fluff root (Defaults to <path>-fluff)",
+    )
+    parser.add_argument(
+        "--spath", help="Path to Shimmie root (optional, for Postgres MD5 whitelist checking)"
+    )
+    parser.add_argument(
+        "--dir-as-artist",
+        action="store_true",
+        help="Prepend parent directory name as an artist:<name> tag in generated sidecars",
+    )
+    parser.add_argument(
+        "--reso-fluff",
+        default="",
+        help='Comma-separated WxH resolutions to flag as truefluff in Stage 2 (e.g., "640x360,900x506")',
+    )
+    parser.add_argument(
+        "--reso-protect",
+        default="",
+        help="Comma-separated exact WxH resolutions protected from Stage 2 resolution/geometry rules",
+    )
+    parser.add_argument(
+        "--thumb-fluff",
+        nargs="?",
+        const="800",
+        default="",
+        metavar="PX",
+        help='Flag images whose longest side matches these px caps (Default when bare: 800; e.g., "600,800")',
+    )
+    parser.add_argument(
+        "--min-long-side",
+        type=int,
+        default=0,
+        help="Minimum longest side in pixels for images; flags smaller previews as truefluff (Default: 0 = off)",
+    )
+    parser.add_argument(
+        "--model",
+        choices=["vit", "vit-large", "swinv2", "convnext", "eva02"],
+        default="eva02",
+        help="SmilingWolf model to use for tag generation (Default: eva02)",
+    )
+    parser.add_argument(
+        "--batch", type=int, default=16, help="Batch size for GPU inference (Default: 16)"
+    )
+    parser.add_argument(
+        "--min-size", type=int, default=250, help="Minimum shortest side in pixels (Default: 250)"
+    )
+    parser.add_argument(
+        "--max-ratio",
+        type=float,
+        default=6.0,
+        help="Maximum aspect ratio before flagging (Default: 6.0)",
+    )
+    parser.add_argument(
+        "--gen-threshold",
+        type=float,
+        default=0.35,
+        help="General tag confidence threshold (Default: 0.35)",
+    )
+    parser.add_argument(
+        "--char-threshold",
+        type=float,
+        default=0.75,
+        help="Character tag confidence threshold (Default: 0.75)",
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=max(1, (os.cpu_count() or 1) // 2),
+        help="Thread count for Stage 1 & 2 pre-filtering",
+    )
+    parser.add_argument(
+        "--no-stage3a-shortcircuit",
+        action="store_true",
+        help="Run EVA02 on every Stage 3 image instead of short-circuiting high-confidence SigLIP hits",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Write dry-run report and bucket summary without moving files or writing sidecars",
+    )
+    reset_group = parser.add_mutually_exclusive_group()
+    reset_group.add_argument(
+        "--reset",
+        action="store_true",
+        help="Restore files from -truefluff/-fluff buckets while retaining '# Verdict:' sidecars, then exit",
+    )
+    reset_group.add_argument(
+        "--retriage",
+        action="store_true",
+        help="Restore files and re-run loose rules using cached sidecar scores (GPU only for uncached files)",
+    )
+    reset_group.add_argument(
+        "--full-reset",
+        action="store_true",
+        help="Restore files from -truefluff/-fluff buckets and delete all '# Verdict:' sidecars, then exit",
+    )
+    reset_group.add_argument(
+        "--full-retriage",
+        action="store_true",
+        help="Restore files, delete all '# Verdict:' sidecars, and re-run full GPU inference",
+    )
+    parser.add_argument(
+        "--protect-thumbs",
+        action="store_true",
+        help="Protect thumbnail_only previews (from staging_state.db) instead of routing them to -truefluff",
+    )
+    parser.add_argument(
+        "--mine-reso-fluff",
+        action="store_true",
+        help="Read-only scan: find perceptually identical downscaled copies per artist and print size stats",
+    )
+    parser.add_argument(
+        "--dedup-downscales",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Route verified downscaled duplicates to -truefluff/downscaled_duplicate/",
+    )
+    parser.add_argument(
+        "--ignore-existing",
+        action="store_true",
+        help="Bypass Stage 1 MD5 checks (Postgres & posts_cache.db) and force Stage 2/3 triage + sidecars on all files",
+    )
+    _add_xattr_args(parser)
+
+
 def _add_triage_db_parser(subparsers) -> None:
     """Adds the triage-db command."""
     parser = subparsers.add_parser(
@@ -1948,6 +2089,7 @@ def setup_parser():
     _add_sync_pools_parser(subparsers)
     _add_tag_dump_parser(subparsers)
     _add_triage_parser(subparsers)
+    _add_triage_fluffy_parser(subparsers)
     _add_dedup_db_parser(subparsers)
     _add_mine_artists_parser(subparsers)
     _add_triage_db_parser(subparsers)
@@ -2056,6 +2198,11 @@ def _dispatch(args, parser_csv) -> None:
         from tools import triage
 
         triage.run_triage(args)
+
+    elif args.command == "triage-fluffy":
+        from tools import triage_fluffy
+
+        triage_fluffy.run_triage_fluffy(args)
     elif args.command == "dedup-db":
         from tools import dedup_db
 

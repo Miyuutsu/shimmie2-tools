@@ -176,7 +176,7 @@ def _build_fast_index(
         elif t.startswith("series:"):
             real_series_tids.add(tid)
 
-        if not t.startswith(("booru:", "triage:", "source:", "rating:")):
+        if not t.startswith(("booru:", "triage:", "source:", "rating:", "imported_on:")):
             real_by_base[t].add(tid)
             if is_recognized_prefix(t):
                 base_val = t.split(":", 1)[1]

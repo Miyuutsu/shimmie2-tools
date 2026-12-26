@@ -22,7 +22,7 @@ _NON_PERSON_ARTISTS = {
     "unknown_artist",
     "various_artists",
 }
-_DEFAULT_STRIP_PREFIXES = ("booru:", "source:", "triage:", "tagai:", "site:")
+_DEFAULT_STRIP_PREFIXES = ("booru:", "source:", "triage:", "tagai:", "site:", "imported_on:")
 _PLACEHOLDER_TAGS = {"tagme", "artist:tagme", "character:tagme", "series:tagme"}
 _STRIP_NS_PREFIXES = ("artist:", "character:", "series:", "meta:", "language:")
 

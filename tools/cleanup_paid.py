@@ -5,6 +5,7 @@ moves verified originals into a review directory on the source drive, and append
 undo_manifest.jsonl for crash-safe full reversal.
 """
 
+import os
 import shutil
 import sqlite3
 import stat
@@ -15,8 +16,50 @@ from pathlib import Path
 import orjson
 import psycopg2
 
-from functions.common import STAGING_STATE_DB_PATH, abs_no_follow
+from functions.common import IMAGE_EXTS, STAGING_STATE_DB_PATH, VIDEO_EXTS, abs_no_follow
 from functions.db_cache import get_shimmie_db_credentials
+
+
+def _index_triaged_fluff_relpaths(staging_dir: Path) -> dict[str, str]:
+    """Builds {rel_posix: reason} across classic flat -fluff and bucketed -truefluff/-fluff dirs."""
+    allowed_exts = IMAGE_EXTS | VIDEO_EXTS
+    indexed: dict[str, str] = {}
+
+    def _walk_root(root_dir: Path, label: str) -> None:
+        stack = [root_dir]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                            continue
+                        if not (entry.is_symlink() or entry.is_file(follow_symlinks=False)):
+                            continue
+                        if os.path.splitext(entry.name)[1].lower() not in allowed_exts:
+                            continue
+                        rel = Path(entry.path).relative_to(root_dir).as_posix()
+                        indexed[rel] = label
+            except OSError:
+                continue
+
+    for suffix, base_lbl, default_bucketed in (
+        ("-truefluff", "triaged_truefluff", True),
+        ("-fluff", "triaged_fluff", False),
+    ):
+        side_dir = staging_dir.with_name(f"{staging_dir.name}{suffix}")
+        if not side_dir.is_dir():
+            continue
+        is_bucketed = (side_dir / ".triage_fluffy_layout").is_file() or default_bucketed
+        if is_bucketed:
+            for entry in side_dir.iterdir():
+                if entry.is_dir() and not entry.is_symlink():
+                    _walk_root(entry, f"{base_lbl}:{entry.name}")
+        else:
+            _walk_root(side_dir, base_lbl)
+
+    return indexed
 
 
 def _fetch_imported_hashes(md5s: list[str], conn) -> set[str]:
@@ -67,7 +110,7 @@ def _run_move_or_dry_run(args, apply: bool) -> None:
 
     staging_dir = Path(args.staging_dir).resolve()
     source_root = _lookup_source_root(staging_dir)
-    fluff_dir = staging_dir.with_name(f"{staging_dir.name}-fluff")
+    fluff_index = _index_triaged_fluff_relpaths(staging_dir) if args.include_fluff else {}
     review_dir = _resolve_review_dir(args, source_root)
 
     db_cfg = get_shimmie_db_credentials(args.spath)
@@ -130,12 +173,10 @@ def _run_move_or_dry_run(args, apply: bool) -> None:
                     reason = ""
                     if md5 in imported:
                         reason = "imported_in_shimmie"
-                    elif args.include_fluff and staged_str:
+                    elif fluff_index and staged_str:
                         with suppress(ValueError):
-                            staged_rel = Path(staged_str).relative_to(staging_dir)
-                            fluff_cand = fluff_dir / staged_rel
-                            if fluff_cand.exists() or fluff_cand.is_symlink():
-                                reason = "triaged_fluff"
+                            staged_rel = Path(staged_str).relative_to(staging_dir).as_posix()
+                            reason = fluff_index.get(staged_rel, "")
 
                     if not reason:
                         skipped_unimported += 1

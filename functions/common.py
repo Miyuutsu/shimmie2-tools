@@ -377,7 +377,7 @@ def expand_tags_for_blacklist(tags: Iterable[str]) -> set[str]:
     for raw_tag in tags:
         tag = raw_tag.lower()
         clean_tags.add(tag)
-        if tag.startswith(("tagai:", "booru:", "triage:", "source:")):
+        if tag.startswith(("tagai:", "booru:", "triage:", "source:", "imported_on:")):
             continue
         base_tag = tag.split(":", 1)[1] if ":" in tag else tag
         clean_tags.add(base_tag)

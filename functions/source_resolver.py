@@ -96,7 +96,16 @@ SOURCE_ID_PREFIXES = {
     "f_id",
     "tweeter_id",
 }
-CORE_PASSTHROUGH_PREFIXES = {"character", "source", "booru", "tagai", "triage", "site", "studio"}
+CORE_PASSTHROUGH_PREFIXES = {
+    "character",
+    "source",
+    "booru",
+    "tagai",
+    "triage",
+    "site",
+    "studio",
+    "imported_on",
+}
 RECOGNIZED_PREFIXES = (
     STRIP_GENERAL_PREFIXES
     | SERIES_PREFIXES

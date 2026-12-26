@@ -797,6 +797,7 @@ def _get_shimmie_stage1_info(
                               AND t.tag NOT LIKE 'series:%%'
                               AND t.tag NOT LIKE 'meta:%%'
                               AND t.tag NOT LIKE 'site:%%'
+                              AND t.tag NOT LIKE 'imported_on:%%'
                               AND t.tag NOT LIKE 'triage:%%'
                               AND t.tag != 'tagme'
                         ) AS real_gen_count

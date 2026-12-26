@@ -160,7 +160,9 @@ def parse_tags_for_cache(tags: Iterable[str]) -> tuple[str, str, str, str, str]:
     source_val = ""
 
     for tag in tags:
-        if tag in {"tagme", "artist:tagme", "character:tagme", "series:tagme"}:
+        if tag in {"tagme", "artist:tagme", "character:tagme", "series:tagme"} or tag.startswith(
+            "imported_on:"
+        ):
             continue
         if is_recognized_prefix(tag):
             prefix, _, value = tag.partition(":")
