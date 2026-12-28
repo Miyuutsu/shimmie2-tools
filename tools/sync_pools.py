@@ -1,6 +1,5 @@
 """Builds and chronologically orders per-artist Shimmie2 Pools from database/timeline_index.db."""
 
-import re
 import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
@@ -11,6 +10,7 @@ import tqdm
 
 from functions.common import TIMELINE_DB_PATH
 from functions.db_cache import get_shimmie_db_credentials, load_char_and_artist_maps
+from functions.source_resolver import MULTI_IMAGE_PLATFORMS, parse_source_identity
 from tools.importer import _resolve_user_id
 
 _DATE_SOURCE_RANK = {
@@ -58,10 +58,133 @@ class PoolEntry:
     page_index: int
 
 
-PIXIV_SRC_RE = re.compile(
-    r"^https?://(?:www\.)?pixiv\.net/(?:en/)?artworks/(\d+)/?$", re.IGNORECASE
+_SOURCE_POOL_PREFIXES = tuple(
+    f"{_format_tag_title(p).lower()} " for p in sorted(MULTI_IMAGE_PLATFORMS)
 )
-PIXIV_PAGE_RE = re.compile(r"_p(\d{1,4})(?:[_.\s-]|$)", re.IGNORECASE)
+
+
+def _load_artist_tid_map(cur) -> dict[str, int]:
+    """Loads {artist_slug_lower: tag_id} for all active artist:* tags in PostgreSQL."""
+    cur.execute("SELECT id, substring(tag FROM 8) FROM tags WHERE tag LIKE 'artist:%%'")
+    return {str(slug).strip().lower(): int(tid) for tid, slug in cur.fetchall() if slug}
+
+
+def _filter_valid_tail(
+    cur,
+    artist_slug: str,
+    tail_ids: list[int],
+    artist_tid_by_slug: dict[str, int],
+) -> list[int]:
+    """Keeps only existing pool_images IDs that still carry artist:<artist_slug> in PostgreSQL."""
+    if not tail_ids:
+        return []
+    artist_tid = artist_tid_by_slug.get(artist_slug.lower())
+    if artist_tid is None:
+        return []
+    valid_ids: set[int] = set()
+    for i in range(0, len(tail_ids), 10000):
+        chunk = tail_ids[i : i + 10000]
+        cur.execute(
+            "SELECT image_id FROM image_tags WHERE tag_id = %s AND image_id = ANY(%s)",
+            (artist_tid, chunk),
+        )
+        valid_ids.update(int(r[0]) for r in cur.fetchall())
+    return [iid for iid in tail_ids if iid in valid_ids]
+
+
+def _scrub_stale_template_pools(
+    cur,
+    existing_pools: dict[str, tuple[int, int, str]],
+    active_artists_lower: set[str],
+    artist_tid_by_slug: dict[str, int],
+    *,
+    title_fmt: str,
+    primary_tag: str,
+    tag_title: str,
+    artist_filter: str,
+    replace: bool,
+    dry_run: bool,
+) -> tuple[int, int, int]:
+    """Scrubs stale posts from inactive pools matching title_fmt so --prune-empty can delete empty ones."""
+    sentinel = "\x00ARTIST\x00"
+    rendered = title_fmt.format(artist=sentinel, tag=primary_tag, tag_title=tag_title)
+    if sentinel not in rendered:
+        return 0, 0, 0
+    tpl_prefix, tpl_suffix = rendered.split(sentinel, 1)
+    if not tpl_prefix and not tpl_suffix:
+        return 0, 0, 0
+
+    pools_scrubbed = 0
+    links_removed = 0
+    pools_emptied = 0
+
+    for title, (pool_id, cur_posts, desc) in sorted(existing_pools.items()):
+        if tpl_prefix and not title.startswith(tpl_prefix):
+            continue
+        if tpl_suffix and not title.endswith(tpl_suffix):
+            continue
+        end_idx = len(title) - len(tpl_suffix) if tpl_suffix else len(title)
+        pool_artist = title[len(tpl_prefix) : end_idx].strip()
+        if not pool_artist:
+            continue
+        pool_artist_low = pool_artist.lower()
+        if pool_artist_low in active_artists_lower:
+            continue
+        if artist_filter and pool_artist_low != artist_filter:
+            continue
+        if " " in pool_artist and f"for artist:{pool_artist_low}" not in desc.lower():
+            continue
+
+        cur.execute(
+            "SELECT image_id FROM pool_images WHERE pool_id = %s ORDER BY image_order ASC",
+            (pool_id,),
+        )
+        existing_ids = [int(r[0]) for r in cur.fetchall()]
+        if not existing_ids and cur_posts == 0:
+            continue
+
+        valid_ids = (
+            []
+            if replace
+            else _filter_valid_tail(cur, pool_artist_low, existing_ids, artist_tid_by_slug)
+        )
+        removed = len(existing_ids) - len(valid_ids)
+        if removed == 0 and cur_posts == len(valid_ids):
+            continue
+
+        pools_scrubbed += 1
+        links_removed += removed
+        if not valid_ids:
+            pools_emptied += 1
+
+        if dry_run:
+            if pools_scrubbed <= 25:
+                print(
+                    f"  [DRY RUN SCRUB] '{title}': -{removed:,} stale post(s) "
+                    f"({len(existing_ids):,} -> {len(valid_ids):,})"
+                )
+            continue
+
+        cur.execute("DELETE FROM pool_images WHERE pool_id = %s", (pool_id,))
+        if valid_ids:
+            psycopg2.extras.execute_values(
+                cur,
+                "INSERT INTO pool_images (pool_id, image_id, image_order) VALUES %s",
+                [(pool_id, iid, pos) for pos, iid in enumerate(valid_ids, start=1)],
+                page_size=5000,
+            )
+        cur.execute(
+            "UPDATE pools SET posts = %s, lastupdated = CURRENT_TIMESTAMP WHERE id = %s",
+            (len(valid_ids), pool_id),
+        )
+
+    if pools_scrubbed:
+        prefix = "[DRY RUN] Would scrub" if dry_run else "[*] Scrubbed"
+        print(
+            f"\n{prefix} {pools_scrubbed:,} inactive matching pool(s): "
+            f"-{links_removed:,} stale post link(s) ({pools_emptied:,} now empty)."
+        )
+    return pools_scrubbed, links_removed, pools_emptied
 
 
 def _prune_empty_and_report_orphans(cur, *, dry_run: bool) -> None:
@@ -98,13 +221,18 @@ def _prune_empty_and_report_orphans(cur, *, dry_run: bool) -> None:
     for pid, title, posts in cur.fetchall():
         if int(pid) in empty_ids or " - " not in str(title):
             continue
-        artist_prefix = str(title).split(" - ", 1)[0].strip().lower()
+        title_str = str(title)
+        left_first, right_rest = (p.strip().lower() for p in title_str.split(" - ", 1))
+        left_rest, right_last = (p.strip().lower() for p in title_str.rsplit(" - ", 1))
         if (
-            artist_prefix
-            and artist_prefix not in active_artists
-            and not artist_prefix.startswith("pixiv ")
+            left_first in active_artists
+            or right_rest in active_artists
+            or left_rest in active_artists
+            or right_last in active_artists
+            or left_first.startswith(_SOURCE_POOL_PREFIXES)
         ):
-            orphan_titles.append((int(pid), str(title), int(posts or 0)))
+            continue
+        orphan_titles.append((int(pid), title_str, int(posts or 0)))
 
     if orphan_titles:
         print(
@@ -116,10 +244,16 @@ def _prune_empty_and_report_orphans(cur, *, dry_run: bool) -> None:
             print(f"  ... and {len(orphan_titles) - 30:,} more")
 
 
-def _sync_pools_from_pixiv_sources(args, db_config: dict) -> None:
-    """Creates/updates multi-page Pixiv artwork pools directly from PostgreSQL images.source."""
+def _sync_pools_from_sources(args, db_config: dict) -> None:
+    """Creates/updates multi-page post pools directly from PostgreSQL images.source across supported platforms."""
     min_pages = max(2, int(getattr(args, "min_pages", 2) or 2))
     artist_filter = (getattr(args, "artist", "") or "").strip().lower()
+    raw_plat = (getattr(args, "platform", "pixiv") or "pixiv").strip().lower()
+    allowed_platforms = (
+        MULTI_IMAGE_PLATFORMS
+        if raw_plat == "all"
+        else {("twitter" if p == "x" else p) for p in (x.strip() for x in raw_plat.split(",")) if p}
+    )
     is_public = bool(getattr(args, "public", False))
     reverse_order = bool(getattr(args, "desc", False))
     effective_user = getattr(args, "user", None) or str(db_config.get("user") or "")
@@ -127,42 +261,64 @@ def _sync_pools_from_pixiv_sources(args, db_config: dict) -> None:
     with psycopg2.connect(**db_config) as conn, conn.cursor() as cur:
         user_id = _resolve_user_id(cur, effective_user)
 
-        print(f"[*] Scanning PostgreSQL for multi-page Pixiv artworks (>= {min_pages} pages)...")
-        cur.execute(
-            """
-            WITH multi AS (
-                SELECT source
-                FROM images
-                WHERE source LIKE 'https://www.pixiv.net/en/artworks/%%'
-                GROUP BY source
-                HAVING COUNT(*) >= %s
+        plat_lbl = "all platforms" if raw_plat == "all" else ", ".join(sorted(allowed_platforms))
+        print(f"[*] Scanning PostgreSQL for multi-page sets ({plat_lbl}, >= {min_pages} pages)...")
+
+        if allowed_platforms == {"pixiv"}:
+            cur.execute(
+                """
+                WITH multi AS (
+                    SELECT source
+                    FROM images
+                    WHERE source LIKE '%%pixiv.net/%%artworks/%%'
+                       OR source LIKE '%%pximg.net/%%'
+                    GROUP BY source
+                    HAVING COUNT(*) >= %s
+                )
+                SELECT i.id, i.source, COALESCE(i.filename, '')
+                FROM images i
+                JOIN multi m ON m.source = i.source
+                """,
+                (min_pages,),
             )
-            SELECT i.id, i.source, COALESCE(i.filename, '')
-            FROM images i
-            JOIN multi m ON m.source = i.source
-            """,
-            (min_pages,),
-        )
+        else:
+            cur.execute(
+                """
+                WITH multi AS (
+                    SELECT source
+                    FROM images
+                    WHERE source IS NOT NULL AND BTRIM(source) != ''
+                    GROUP BY source
+                    HAVING COUNT(*) >= %s
+                )
+                SELECT i.id, i.source, COALESCE(i.filename, '')
+                FROM images i
+                JOIN multi m ON m.source = i.source
+                """,
+                (min_pages,),
+            )
+
         rows = cur.fetchall()
-        if not rows:
-            print("[✓] No multi-page Pixiv sets found.")
+        by_post: dict[tuple[str, str], list[tuple[int, int, str, str]]] = defaultdict(list)
+        all_ids: list[int] = []
+        for iid, src, fname in rows:
+            ident = parse_source_identity(str(src), str(fname))
+            if not ident.post_id or ident.platform not in allowed_platforms:
+                continue
+            page_num = ident.page_num if ident.page_num is not None else 999999
+            by_post[(ident.platform, ident.post_id)].append(
+                (int(iid), page_num, str(fname), ident.canonical_url)
+            )
+            all_ids.append(int(iid))
+
+        by_post = {k: v for k, v in by_post.items() if len(v) >= min_pages}
+        if not by_post:
+            print(f"[✓] No multi-page sets found ({plat_lbl}).")
             if getattr(args, "prune_empty", False):
                 _prune_empty_and_report_orphans(cur, dry_run=args.dry_run)
                 if not args.dry_run:
                     conn.commit()
             return
-
-        by_artwork: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
-        all_ids: list[int] = []
-        for iid, src, fname in rows:
-            m = PIXIV_SRC_RE.match(str(src).strip())
-            if not m:
-                continue
-            art_id = m.group(1)
-            pm = PIXIV_PAGE_RE.search(str(fname))
-            page_num = int(pm.group(1)) if pm else 999999
-            by_artwork[art_id].append((int(iid), page_num, str(fname)))
-            all_ids.append(int(iid))
 
         artist_by_img: dict[int, set[str]] = defaultdict(set)
         for i in range(0, len(all_ids), 10000):
@@ -189,15 +345,21 @@ def _sync_pools_from_pixiv_sources(args, db_config: dict) -> None:
 
         synced = 0
         unchanged = 0
-        for art_id, items in sorted(by_artwork.items()):
-            artists = sorted({a for iid, _, _ in items for a in artist_by_img.get(iid, ())})
+        for (plat, post_id), items in sorted(by_post.items()):
+            artists = sorted({a for iid, _, _, _ in items for a in artist_by_img.get(iid, ())})
             artist_lbl = artists[0] if len(artists) == 1 else ""
             if artist_filter and artist_lbl.lower() != artist_filter:
                 continue
 
             items.sort(key=lambda x: (x[1], x[2], x[0]), reverse=reverse_order)
-            ordered_ids = [iid for iid, _, _ in items]
-            title = (f"{artist_lbl} - Pixiv {art_id}" if artist_lbl else f"Pixiv {art_id}")[:255]
+            ordered_ids = [iid for iid, _, _, _ in items]
+            plat_title = _format_tag_title(plat)
+            title = (
+                f"{artist_lbl} - {plat_title} {post_id}"
+                if artist_lbl
+                else f"{plat_title} {post_id}"
+            )[:255]
+            canon_url = next((u for _, _, _, u in items if u), "")
 
             if args.dry_run:
                 print(f"  [DRY RUN] Pool '{title}': {len(ordered_ids):,} pages")
@@ -226,7 +388,7 @@ def _sync_pools_from_pixiv_sources(args, db_config: dict) -> None:
                         user_id,
                         is_public,
                         title,
-                        f"Multi-page Pixiv artwork https://www.pixiv.net/en/artworks/{art_id}",
+                        f"Multi-page {plat_title} post {canon_url}".strip(),
                     ),
                 )
                 pool_id = int(cur.fetchone()[0])
@@ -250,7 +412,268 @@ def _sync_pools_from_pixiv_sources(args, db_config: dict) -> None:
             conn.commit()
 
         print(
-            f"\n[✓] Pixiv source-pool sync complete: {synced:,} synced/previewed, "
+            f"\n[✓] Source-pool sync complete ({plat_lbl}): {synced:,} synced/previewed, "
+            f"{unchanged:,} unchanged."
+        )
+
+
+def _sync_pools_from_db(args, db_config: dict) -> None:
+    """Builds/updates per-artist pools directly from PostgreSQL using --tag (no timeline_index.db)."""
+    raw_tag_arg = (getattr(args, "tag", "") or "").strip().lower()
+    tag_list = [t.strip() for t in raw_tag_arg.split(",") if t.strip()]
+    if not tag_list or "all" in tag_list:
+        print(
+            "[ERROR] --from-db requires one or more concrete tags via --tag "
+            '(e.g., --tag "imported_on:20261226" or --tag "twitter,imported_on:20261226").'
+        )
+        return
+
+    _, raw_artist_map = load_char_and_artist_maps(require_files=False)
+    artist_map = {
+        k.strip().lower(): v.strip().lower() for k, v in raw_artist_map.items() if k and v
+    }
+    raw_artist_filter = (getattr(args, "artist", "") or "").strip().lower()
+    artist_filter = artist_map.get(raw_artist_filter, raw_artist_filter)
+    min_posts = max(1, int(getattr(args, "min_posts", 1) or 1))
+    is_public = bool(getattr(args, "public", False))
+    reverse_order = bool(getattr(args, "desc", False))
+    replace_pools = bool(getattr(args, "replace", False))
+    effective_user = getattr(args, "user", None) or str(db_config.get("user") or "")
+
+    primary_tag = tag_list[0]
+    tag_title = _format_tag_title(primary_tag)
+    title_fmt = (
+        args.title_template
+        if getattr(args, "title_template", None)
+        else (
+            "{artist} - Paid Rewards" if primary_tag == "paid_reward" else "{artist} - {tag_title}"
+        )
+    )
+
+    with psycopg2.connect(**db_config) as conn, conn.cursor() as cur:
+        user_id = _resolve_user_id(cur, effective_user)
+
+        cur.execute("SELECT LOWER(tag), id FROM tags WHERE LOWER(tag) = ANY(%s)", (tag_list,))
+        found_tags = {str(t): int(tid) for t, tid in cur.fetchall()}
+        missing = [t for t in tag_list if t not in found_tags]
+        if missing:
+            print(f"[!] Tag(s) not found in PostgreSQL: {', '.join(missing)}")
+            return
+
+        req_tids = [found_tags[t] for t in tag_list]
+        extra_clauses = [
+            "EXISTS (SELECT 1 FROM image_tags it_x WHERE it_x.image_id = i.id AND it_x.tag_id = %s)"
+            for _ in req_tids[1:]
+        ]
+        extra_sql = f" AND {' AND '.join(extra_clauses)}" if extra_clauses else ""
+
+        print(f"[*] Querying PostgreSQL posts matching tag(s): {', '.join(tag_list)}...")
+        cur.execute(
+            f"""
+            SELECT i.id, COALESCE(i.source, ''), COALESCE(i.filename, '')
+            FROM image_tags it0
+            JOIN images i ON i.id = it0.image_id
+            WHERE it0.tag_id = %s{extra_sql}
+            """,
+            tuple(req_tids),
+        )
+        rows = [(int(r[0]), str(r[1]), str(r[2])) for r in cur.fetchall()]
+        if not rows:
+            print(f"[!] No posts matched tag(s): {', '.join(tag_list)}")
+            if getattr(args, "prune_empty", False):
+                _prune_empty_and_report_orphans(cur, dry_run=args.dry_run)
+                if not args.dry_run:
+                    conn.commit()
+            return
+
+        artist_by_img: dict[int, set[str]] = defaultdict(set)
+        all_ids = [r[0] for r in rows]
+        for i in tqdm.tqdm(
+            range(0, len(all_ids), 10000),
+            desc="Loading artist tags",
+            leave=False,
+        ):
+            chunk = all_ids[i : i + 10000]
+            cur.execute(
+                """
+                WITH artist_tags AS MATERIALIZED (
+                    SELECT id, tag
+                    FROM tags
+                    WHERE tag LIKE 'artist:%%'
+                      AND tag NOT IN (
+                          'artist:tagme',
+                          'artist:banned_artist',
+                          'artist:anonymous_artist',
+                          'artist:unknown_artist',
+                          'artist:various_artists'
+                      )
+                )
+                SELECT it.image_id, at.tag
+                FROM image_tags it
+                JOIN artist_tags at ON at.id = it.tag_id
+                WHERE it.image_id = ANY(%s)
+                """,
+                (chunk,),
+            )
+            for img_id, tag in cur.fetchall():
+                artist_by_img[int(img_id)].add(str(tag).split(":", 1)[1])
+
+        pools_by_artist: dict[str, list[tuple[float, str, int, int, str, int]]] = defaultdict(list)
+        no_artist_cnt = 0
+        for img_id, src, fname in rows:
+            live_artists = artist_by_img.get(img_id)
+            if not live_artists:
+                no_artist_cnt += 1
+                continue
+            ident = parse_source_identity(src, fname)
+            sort_item = (
+                ident.published_ts,
+                ident.platform,
+                ident.post_id_num,
+                ident.page_num if ident.page_num is not None else 0,
+                fname.lower(),
+                img_id,
+            )
+            for canon in sorted({artist_map.get(a.lower(), a) for a in live_artists}):
+                if artist_filter and canon.lower() != artist_filter:
+                    continue
+                pools_by_artist[canon].append(sort_item)
+
+        if min_posts > 1:
+            pools_by_artist = {
+                a: items for a, items in pools_by_artist.items() if len(items) >= min_posts
+            }
+
+        print(
+            f"[INFO] Matched {len(rows):,} post(s) across {len(pools_by_artist):,} artist pool(s) "
+            f"(skipped {no_artist_cnt:,} post(s) without a real artist:* tag)."
+        )
+
+        artist_tid_by_slug = _load_artist_tid_map(cur)
+        active_artists_lower = {a.lower() for a in pools_by_artist}
+        cur.execute("SELECT id, title, posts, COALESCE(description, '') FROM pools")
+        existing_pools: dict[str, tuple[int, int, str]] = {
+            str(t): (int(pid), int(cnt or 0), str(desc)) for pid, t, cnt, desc in cur.fetchall()
+        }
+
+        if args.dry_run:
+            ranked = sorted(pools_by_artist.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+            new_cnt = sum(
+                1
+                for a, _ in ranked
+                if title_fmt.format(artist=a, tag=primary_tag, tag_title=tag_title)[:255]
+                not in existing_pools
+            )
+            upd_cnt = len(ranked) - new_cnt
+            print(
+                f"\n[DRY RUN] Would create {new_cnt:,} new pool(s) and check/update {upd_cnt:,} existing pool(s)."
+            )
+            print("Top 25 pools by post count:")
+            for artist, items in ranked[:25]:
+                title = title_fmt.format(artist=artist, tag=primary_tag, tag_title=tag_title)[:255]
+                tag_lbl = "UPDATE" if title in existing_pools else "NEW"
+                print(f"  [{tag_lbl}] '{title}': {len(items):,} post(s)")
+            _scrub_stale_template_pools(
+                cur,
+                existing_pools,
+                active_artists_lower,
+                artist_tid_by_slug,
+                title_fmt=title_fmt,
+                primary_tag=primary_tag,
+                tag_title=tag_title,
+                artist_filter=artist_filter,
+                replace=replace_pools,
+                dry_run=True,
+            )
+            if getattr(args, "prune_empty", False):
+                _prune_empty_and_report_orphans(cur, dry_run=True)
+            return
+
+        created = 0
+        updated = 0
+        unchanged = 0
+        for artist, items in tqdm.tqdm(
+            sorted(pools_by_artist.items()), desc="Syncing DB pools", unit="pool"
+        ):
+            if reverse_order:
+                items.sort(key=lambda e: (-e[0], e[1], -e[2], e[3], e[4], e[5]))
+            else:
+                items.sort(key=lambda e: (e[0], e[1], e[2], e[3], e[4], e[5]))
+
+            ordered_ids = list(dict.fromkeys(e[5] for e in items))
+            title = title_fmt.format(artist=artist, tag=primary_tag, tag_title=tag_title)[:255]
+
+            if existing := existing_pools.get(title):
+                pool_id, current_posts, _ = existing
+                cur.execute(
+                    "SELECT image_id FROM pool_images WHERE pool_id = %s ORDER BY image_order ASC",
+                    (pool_id,),
+                )
+                existing_ids = [int(r[0]) for r in cur.fetchall()]
+                if replace_pools:
+                    final_ids = ordered_ids
+                else:
+                    indexed_set = set(ordered_ids)
+                    raw_tail = list(
+                        dict.fromkeys(iid for iid in existing_ids if iid not in indexed_set)
+                    )
+                    manual_tail = _filter_valid_tail(cur, artist, raw_tail, artist_tid_by_slug)
+                    final_ids = ordered_ids + manual_tail
+
+                if final_ids == existing_ids and current_posts == len(final_ids):
+                    unchanged += 1
+                    continue
+                cur.execute("DELETE FROM pool_images WHERE pool_id = %s", (pool_id,))
+                updated += 1
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO pools (user_id, public, title, description, posts)
+                    VALUES (%s, %s, %s, %s, 0)
+                    RETURNING id
+                    """,
+                    (
+                        user_id,
+                        is_public,
+                        title,
+                        f"DB-synced {tag_title} archive for artist:{artist} (tags: {', '.join(tag_list)})",
+                    ),
+                )
+                pool_id = int(cur.fetchone()[0])
+                final_ids = ordered_ids
+                created += 1
+
+            psycopg2.extras.execute_values(
+                cur,
+                "INSERT INTO pool_images (pool_id, image_id, image_order) VALUES %s",
+                [(pool_id, iid, pos) for pos, iid in enumerate(final_ids, start=1)],
+                page_size=5000,
+            )
+            cur.execute(
+                "UPDATE pools SET posts = %s, lastupdated = CURRENT_TIMESTAMP WHERE id = %s",
+                (len(final_ids), pool_id),
+            )
+            existing_pools[title] = (pool_id, len(final_ids), "")
+
+        _scrub_stale_template_pools(
+            cur,
+            existing_pools,
+            active_artists_lower,
+            artist_tid_by_slug,
+            title_fmt=title_fmt,
+            primary_tag=primary_tag,
+            tag_title=tag_title,
+            artist_filter=artist_filter,
+            replace=replace_pools,
+            dry_run=False,
+        )
+
+        if getattr(args, "prune_empty", False):
+            _prune_empty_and_report_orphans(cur, dry_run=False)
+
+        conn.commit()
+        print(
+            f"\n[✓] DB pool sync complete: {created:,} created, {updated:,} updated, "
             f"{unchanged:,} unchanged."
         )
 
@@ -263,7 +686,11 @@ def run_sync_pools(args) -> None:
         return
 
     if getattr(args, "from_sources", False):
-        _sync_pools_from_pixiv_sources(args, db_config)
+        _sync_pools_from_sources(args, db_config)
+        return
+
+    if getattr(args, "from_db", False):
+        _sync_pools_from_db(args, db_config)
         return
 
     if not TIMELINE_DB_PATH.is_file():
@@ -493,15 +920,17 @@ def run_sync_pools(args) -> None:
         )
         reverse_order = bool(getattr(args, "desc", False))
         is_public = bool(getattr(args, "public", False))
+        replace_pools = bool(getattr(args, "replace", False))
 
         print(
             f"[INFO] Tag '{tag_filter}': matched {len(matched_images):,}/{len(by_md5):,} indexed files "
             f"across {len(pools_by_artist):,} artist pool(s)."
         )
 
-        cur.execute("SELECT id, title, posts FROM pools")
-        existing_pools: dict[str, tuple[int, int]] = {
-            str(t): (int(pid), int(cnt or 0)) for pid, t, cnt in cur.fetchall()
+        artist_tid_by_slug = _load_artist_tid_map(cur)
+        cur.execute("SELECT id, title, posts, COALESCE(description, '') FROM pools")
+        existing_pools: dict[str, tuple[int, int, str]] = {
+            str(t): (int(pid), int(cnt or 0), str(desc)) for pid, t, cnt, desc in cur.fetchall()
         }
         active_artists_lower = {a.lower() for a in pools_by_artist}
 
@@ -545,7 +974,7 @@ def run_sync_pools(args) -> None:
                 if alias_title == title:
                     continue
                 if obs := existing_pools.get(alias_title):
-                    obs_id, obs_posts = obs
+                    obs_id, obs_posts, _ = obs
                     if obs_id not in seen_obs_ids:
                         seen_obs_ids.add(obs_id)
                         obsolete_pools.append((obs_id, alias_title, obs_posts))
@@ -573,17 +1002,24 @@ def run_sync_pools(args) -> None:
             needs_write = True
 
             if existing_pool is not None:
-                pool_id, current_posts = existing_pool
-                # Preserve any manually added images in the pool (or merged alias pools)
+                pool_id, current_posts, _ = existing_pool
                 cur.execute(
                     "SELECT image_id FROM pool_images WHERE pool_id = %s ORDER BY image_order ASC",
                     (pool_id,),
                 )
                 existing_ids = [int(r[0]) for r in cur.fetchall()]
-                manual_tail = [
-                    iid for iid in (*existing_ids, *obsolete_extra_ids) if iid not in indexed_set
-                ]
-                final_ids = ordered_ids + list(dict.fromkeys(manual_tail))
+                if replace_pools:
+                    final_ids = ordered_ids
+                else:
+                    raw_tail = list(
+                        dict.fromkeys(
+                            iid
+                            for iid in (*existing_ids, *obsolete_extra_ids)
+                            if iid not in indexed_set
+                        )
+                    )
+                    manual_tail = _filter_valid_tail(cur, artist, raw_tail, artist_tid_by_slug)
+                    final_ids = ordered_ids + manual_tail
 
                 if final_ids == existing_ids and current_posts == len(final_ids):
                     needs_write = False
@@ -609,8 +1045,14 @@ def run_sync_pools(args) -> None:
                     ),
                 )
                 pool_id = int(cur.fetchone()[0])
-                manual_tail = [iid for iid in obsolete_extra_ids if iid not in indexed_set]
-                final_ids = ordered_ids + list(dict.fromkeys(manual_tail))
+                if replace_pools:
+                    final_ids = ordered_ids
+                else:
+                    raw_tail = list(
+                        dict.fromkeys(iid for iid in obsolete_extra_ids if iid not in indexed_set)
+                    )
+                    manual_tail = _filter_valid_tail(cur, artist, raw_tail, artist_tid_by_slug)
+                    final_ids = ordered_ids + manual_tail
 
             if needs_write:
                 psycopg2.extras.execute_values(
@@ -627,7 +1069,7 @@ def run_sync_pools(args) -> None:
                     """,
                     (len(final_ids), pool_id),
                 )
-                existing_pools[title] = (pool_id, len(final_ids))
+                existing_pools[title] = (pool_id, len(final_ids), "")
                 print(f"  [✓] Synced pool '{title}' (id={pool_id}): {len(final_ids):,} posts")
 
             for obs_id, obs_title, obs_posts in obsolete_pools:
@@ -638,6 +1080,19 @@ def run_sync_pools(args) -> None:
                     f"  [-] Merged & removed obsolete alias pool '{obs_title}' "
                     f"(id={obs_id}, {obs_posts:,} posts) -> '{title}'"
                 )
+
+        _scrub_stale_template_pools(
+            cur,
+            existing_pools,
+            active_artists_lower,
+            artist_tid_by_slug,
+            title_fmt=title_fmt,
+            primary_tag=tag_filter,
+            tag_title=tag_title,
+            artist_filter=artist_filter,
+            replace=replace_pools,
+            dry_run=args.dry_run,
+        )
 
         if getattr(args, "prune_empty", False):
             _prune_empty_and_report_orphans(cur, dry_run=args.dry_run)

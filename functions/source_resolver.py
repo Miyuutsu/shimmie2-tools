@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Iterable
+from dataclasses import dataclass
 from urllib.parse import urlparse
 
 STRIP_GENERAL_PREFIXES = {
@@ -506,6 +507,156 @@ def convert_cdn_url(image_url: str) -> str:
     if match := PIXIV_LEGACY_USER_RE.search(image_url):
         return f"https://www.pixiv.net/en/users/{match.group(1)}"
     return image_url
+
+
+TWITTER_EPOCH_MS = 1288834974657
+
+MULTI_IMAGE_PLATFORMS = frozenset(
+    {
+        "pixiv",
+        "twitter",
+        "fanbox",
+        "fantia",
+        "patreon",
+        "nijie",
+        "tumblr",
+        "skeb",
+        "booth",
+        "subscribestar",
+        "bluesky",
+        "misskey",
+        "baraag",
+        "pawoo",
+    }
+)
+
+# (platform_or_None, regex): when platform is None, group(1) is platform and group(2) is post_id
+CANONICAL_POST_URL_PATTERNS: tuple[tuple[str | None, re.Pattern[str]], ...] = (
+    ("pixiv", re.compile(r"pixiv\.net/(?:en/)?artworks/(\d+)", re.IGNORECASE)),
+    (
+        "twitter",
+        re.compile(
+            r"(?:(?:www|mobile)\.)?(?:x|twitter)\.com/(?:[^/\s]+|i/web)/status/(\d{15,20})",
+            re.IGNORECASE,
+        ),
+    ),
+    ("fanbox", re.compile(r"fanbox\.cc/@[^/\s]+/posts/(\d+)", re.IGNORECASE)),
+    ("fantia", re.compile(r"fantia\.jp/posts/(\d+)", re.IGNORECASE)),
+    ("patreon", re.compile(r"patreon\.com/posts/(?:[^/\s]+-)?(\d+)", re.IGNORECASE)),
+    (
+        None,
+        re.compile(
+            r"(?:pawchive\.pw|kemono\.(?:cr|su|party))/([a-z0-9_]+)/user/[^/\s]+/post/([a-zA-Z0-9_-]+)",
+            re.IGNORECASE,
+        ),
+    ),
+    ("nijie", re.compile(r"nijie\.info/view\.php\?(?:[^#]*&)?id=(\d+)", re.IGNORECASE)),
+    ("tumblr", re.compile(r"[\w-]+\.tumblr\.com/post/(\d+)", re.IGNORECASE)),
+    ("skeb", re.compile(r"skeb\.jp/@[^/\s]+/works/(\d+)", re.IGNORECASE)),
+    ("booth", re.compile(r"booth\.pm/(?:[a-z-]+/)?items/(\d+)", re.IGNORECASE)),
+    ("subscribestar", re.compile(r"subscribestar\.(?:adult|com)/posts/(\d+)", re.IGNORECASE)),
+    ("bluesky", re.compile(r"bsky\.app/profile/[^/\s]+/post/([a-zA-Z0-9]+)", re.IGNORECASE)),
+    ("misskey", re.compile(r"misskey\.io/notes/([a-zA-Z0-9]+)", re.IGNORECASE)),
+    ("baraag", re.compile(r"baraag\.net/@[^/\s]+/(\d+)", re.IGNORECASE)),
+    ("pawoo", re.compile(r"pawoo\.net/@[^/\s]+/(\d+)", re.IGNORECASE)),
+    ("danbooru", re.compile(r"(?:danbooru|safebooru)\.donmai\.us/posts/(\d+)", re.IGNORECASE)),
+    ("gelbooru", re.compile(r"gelbooru\.com/.*[?&]id=(\d+)", re.IGNORECASE)),
+    ("yandere", re.compile(r"yande\.re/post/show/(\d+)", re.IGNORECASE)),
+    ("konachan", re.compile(r"konachan\.(?:com|net)/post/show/(\d+)", re.IGNORECASE)),
+    ("e621", re.compile(r"e621\.net/posts/(\d+)", re.IGNORECASE)),
+    ("furaffinity", re.compile(r"furaffinity\.net/view/(\d+)", re.IGNORECASE)),
+    (
+        "sankaku",
+        re.compile(
+            r"sankakucomplex\.com/(?:[a-z]{2}/)?posts?(?:/show)?/([a-zA-Z0-9]+)", re.IGNORECASE
+        ),
+    ),
+)
+
+TWITTER_SNOWFLAKE_FILENAME_RE = re.compile(r"(?:^|[^0-9a-fA-F])(\d{17,20})(?:[^0-9a-fA-F]|$)")
+PAGE_P_RE = re.compile(r"(?:^|[_-])p(\d{1,4})(?:[_.\s-]|$)", re.IGNORECASE)
+PAGE_TRAILING_RE = re.compile(r"[_-](\d{1,3})(?:\.[^.]+)?$")
+
+
+@dataclass(slots=True)
+class SourceIdentity:
+    """Normalized platform, post ID, decoded timestamp, and page number parsed from URL/filename."""
+
+    platform: str = ""
+    post_id: str = ""
+    post_id_num: int = 0
+    published_ts: float = 0.0
+    page_num: int | None = None
+    canonical_url: str = ""
+
+
+def decode_twitter_snowflake(pid: int) -> float:
+    """Decodes a Twitter/X Snowflake ID into a UTC Unix timestamp, or 0.0 if out of range."""
+    if pid < (1 << 22):
+        return 0.0
+    ts = ((pid >> 22) + TWITTER_EPOCH_MS) / 1000.0
+    return ts if 1288834974.0 <= ts <= 4102444800.0 else 0.0
+
+
+def extract_page_number(filename: str | None) -> int | None:
+    """Extracts a page index from _pN (Pixiv / prep-paid) or trailing _N (1-3 digits) filenames."""
+    if not filename:
+        return None
+    if m := PAGE_P_RE.search(filename):
+        return int(m.group(1))
+    if m := PAGE_TRAILING_RE.search(filename):
+        return int(m.group(1))
+    return None
+
+
+def _match_post_url(url: str) -> tuple[str, str]:
+    """Matches a canonical URL against known post-level patterns, returning (platform, post_id)."""
+    if not url:
+        return "", ""
+    for plat, pattern in CANONICAL_POST_URL_PATTERNS:
+        if m := pattern.search(url):
+            if plat is None:
+                return m.group(1).lower(), m.group(2)
+            return plat, m.group(1)
+    return "", ""
+
+
+def parse_source_identity(
+    url: str | None = None,
+    filename: str | None = None,
+) -> SourceIdentity:
+    """Extracts canonical platform, post ID, timestamp, and page number from a source URL and/or filename."""
+    raw_url = (url or "").strip()
+    canon_url = convert_cdn_url(raw_url) if raw_url else ""
+    platform, post_id = _match_post_url(canon_url)
+    published_ts = 0.0
+
+    if not post_id and filename:
+        if file_url := convert_filename_to_source(filename, allow_heuristic=False):
+            platform, post_id = _match_post_url(file_url)
+            if not canon_url:
+                canon_url = file_url
+        if not post_id and (m := TWITTER_SNOWFLAKE_FILENAME_RE.search(filename)):
+            cand = int(m.group(1))
+            if ts := decode_twitter_snowflake(cand):
+                platform = "twitter"
+                post_id = m.group(1)
+                published_ts = ts
+                if not canon_url:
+                    canon_url = f"https://x.com/i/web/status/{post_id}"
+
+    post_id_num = int(post_id) if post_id.isdigit() else 0
+    if platform == "twitter" and post_id_num and published_ts == 0.0:
+        published_ts = decode_twitter_snowflake(post_id_num)
+
+    return SourceIdentity(
+        platform=platform,
+        post_id=post_id,
+        post_id_num=post_id_num,
+        published_ts=published_ts,
+        page_num=extract_page_number(filename),
+        canonical_url=canon_url,
+    )
 
 
 def resolve_best_source(

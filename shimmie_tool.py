@@ -633,15 +633,36 @@ def _add_sync_pools_parser(subparsers) -> None:
         "--desc", action="store_true", help="Order newest-first instead of oldest-first"
     )
     parser.add_argument(
+        "--replace",
+        action="store_true",
+        help="Strictly mirror pool contents to the current query/timeline instead of keeping older valid artist posts",
+    )
+    parser.add_argument(
         "--prune-empty",
         action=argparse.BooleanOptionalAction,
         default=False,
         help="Delete 0-post pools and report existing pools whose artist prefix no longer matches an active artist:* tag",
     )
     parser.add_argument(
+        "--from-db",
+        action="store_true",
+        help="Build/update per-artist pools directly from PostgreSQL using --tag (no timeline_index.db required)",
+    )
+    parser.add_argument(
+        "--min-posts",
+        type=int,
+        default=1,
+        help="Minimum post count per artist required for --from-db pools (Default: 1)",
+    )
+    parser.add_argument(
         "--from-sources",
         action="store_true",
-        help="Build/update multi-page Pixiv artwork pools directly from PostgreSQL images.source",
+        help="Build/update multi-page post pools directly from PostgreSQL images.source",
+    )
+    parser.add_argument(
+        "--platform",
+        default="pixiv",
+        help='Platform filter for --from-sources (e.g., "pixiv", "twitter", "fanbox,fantia", or "all") (Default: pixiv)',
     )
     parser.add_argument(
         "--min-pages",
