@@ -10,18 +10,26 @@ threads = 8
 # log_dir = "logs"         # Directory for default command logs/reports
 
 [triage]
+profile = "strict"         # Built-ins: "strict" | "loose" (or custom [triage.profiles.<name>])
 dedup_downscales = true
 min_long_side = 801
 # reso_fluff = "1024x536,1200x630"
 # reso_protect = "800x600"
 xattr = true
 
-[triage-fluffy]
-dedup_downscales = true
-min_long_side = 801
-# reso_fluff = "1024x536,1200x630"
-# reso_protect = "800x600"
-xattr = true
+# Optional: override built-in profiles or define custom ones via `extends = "strict" | "loose"`.
+# Both CLI flags (e.g., min_long_side) and rule thresholds / tag floors can be overridden here.
+# [triage.profiles.loose]
+# min_long_side = 801
+#
+# [triage.profiles.twitter_loose]
+# extends = "loose"
+# min_long_side = 640
+# min_confident_tags = 7
+#
+# [triage.profiles.twitter_loose.draft_floors]
+# sketch = 0.55
+# monochrome = false        # Set to false or 0 to disable an individual tag rule
 
 [triage-db]
 granular_tags = true

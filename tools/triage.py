@@ -1,7 +1,8 @@
-"""High-throughput content identification, 3-way routing (keep / comic / fluff), and sidecar generator."""
+"""High-throughput content identification, configurable profile routing, and sidecar generator."""
 
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import warnings
@@ -9,8 +10,9 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
+from typing import TextIO
 
 import numpy as np
 import open_clip
@@ -57,6 +59,9 @@ logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
 SIGLIP_REPO = "hf-hub:timm/ViT-B-16-SigLIP-256"
 SIGLIP_SIZE = 256
 TRIAGE_HEADER_PREFIX = b"# Verdict:"
+LAYOUT_MARKER = ".triage_bucketed_layout"
+LEGACY_LAYOUT_MARKER = ".triage_fluffy_layout"
+_BUCKET_CLEAN_RE = re.compile(r"[^a-z0-9_-]+")
 
 TRUSTED_BOORU_TAGS = (
     "booru:danbooru",
@@ -192,6 +197,452 @@ TEXT_LANG_TAGS = {
     "chinese_text",
     "korean_text",
 }
+
+# ==========================================
+# Loose Profile Default Tag Floor Tables
+# ==========================================
+LOOSE_REAL_HARD_FLOORS: dict[str, float] = {
+    "real_life": 0.20,
+    "real_life_insert": 0.20,
+    "photo_(medium)": 0.18,
+    "photorealistic": 0.22,
+    "action_figure": 0.20,
+    "merchandise": 0.20,
+    "acrylic_stand": 0.20,
+    "tin_badge": 0.20,
+    "nendoroid": 0.20,
+    "dakimakura_(medium)": 0.22,
+    "trading_card": 0.25,
+}
+
+LOOSE_REAL_OBJECT_FLOORS: dict[str, float] = {
+    "plush_toy": 0.35,
+    "doll": 0.35,
+    "keychain": 0.35,
+    "sticker": 0.35,
+}
+
+LOOSE_MEME_PARODY_FLOORS: dict[str, float] = {
+    "meme": 0.25,
+    "parody": 0.30,
+    "reaction_image": 0.25,
+    "fake_screenshot": 0.20,
+    "fake_phone_screenshot": 0.20,
+    "phone_screenshot": 0.20,
+    "collage": 0.30,
+    "before_and_after": 0.30,
+    "crudely_drawn": 0.35,
+    "ms_paint_(medium)": 0.30,
+    "oekaki": 0.35,
+    "stick_figure": 0.30,
+    "redraw": 0.40,
+}
+
+LOOSE_UI_FLOORS: dict[str, float] = {
+    "screenshot": 0.20,
+    "interface": 0.20,
+    "website": 0.20,
+    "text_focus": 0.18,
+    "calendar": 0.22,
+    "chart": 0.22,
+    "chat_log": 0.20,
+    "gameplay_mechanics": 0.22,
+    "health_bar": 0.22,
+    "text_messaging": 0.20,
+    "qr_code": 0.25,
+    "barcode": 0.25,
+}
+
+LOOSE_SOFT_UI_TAGS = {
+    "dialogue_box",
+    "copyright_notice",
+    "timestamp",
+    "ad",
+    "logo",
+    "identity_censor",
+    "subtitles",
+    "sample_watermark",
+    "status_bar",
+}
+
+LOOSE_DRAFT_FLOORS: dict[str, float] = {
+    "sketch": 0.45,
+    "unfinished": 0.45,
+    "wip": 0.55,
+    "lineart": 0.60,
+    "monochrome": 0.65,
+    "greyscale": 0.65,
+}
+
+LOOSE_CROP_TAG_FLOORS: dict[str, float] = {
+    "eyes_only": 0.35,
+    "cropped": 0.45,
+    "cropped_torso": 0.45,
+    "cropped_head": 0.45,
+    "cropped_legs": 0.50,
+    "cropped_arms": 0.50,
+    "cropped_shoulders": 0.50,
+}
+
+SIGLIP_REALISM_KEYS = {"irl_photo", "doll_or_figurine", "merch_on_desk"}
+
+_PROFILE_CLI_KEYS = frozenset(
+    {
+        "extends",
+        "profile",
+        "fluffy",
+        "path",
+        "spath",
+        "fluff_dir",
+        "comic_dir",
+        "truefluff_dir",
+        "dir_as_artist",
+        "reso_fluff",
+        "reso_protect",
+        "thumb_fluff",
+        "min_long_side",
+        "model",
+        "batch",
+        "min_size",
+        "max_ratio",
+        "gen_threshold",
+        "char_threshold",
+        "threads",
+        "dry_run",
+        "protect_thumbs",
+        "dedup_downscales",
+        "ignore_existing",
+        "no_stage3a_shortcircuit",
+        "xattr",
+        "xattr_read",
+    }
+)
+
+
+@dataclass(slots=True)
+class TriageProfile:
+    """Configurable rule thresholds and routing layout for triage profiles."""
+
+    name: str = "strict"
+    # Routing & layout
+    bucket_rejects: bool = False
+    use_truefluff: bool = False
+    comic_to_fluff_bucket: bool = False
+    # Stage 3A SigLIP short-circuit
+    s3a_fluff_sum: float = 0.65
+    s3a_realism_shortcircuit: bool = False
+    s3a_realism_fluff_sum: float = 0.78
+    s3a_realism_best: float = 0.65
+    # Stage 3B: Reference sheet protection
+    ref_sheet_eva_floor: float = 0.35
+    ref_sheet_siglip_floor: float = 0.35
+    ref_sheet_promo_max: float = 0.30
+    ref_sheet_fluff_sum_max: float = 1.01
+    ref_sheet_block_real_hard: bool = False
+    # Stage 3B: Comic routing
+    comic_blocker_max: float = 0.22
+    comic_eva_floor: float = 0.30
+    comic_siglip_floor: float = 0.35
+    comic_siglip_keep_ratio: float = 0.70
+    comic_dialogue_floor: float = 0.28
+    comic_dialogue_eva_floor: float = 0.15
+    comic_layout_mv_floor: float = 0.25
+    comic_layout_mono_floor: float = 0.35
+    # Stage 3B: Realism, photos, merch, figures
+    real_hard_floors: dict[str, float] = field(default_factory=dict)
+    real_object_floors: dict[str, float] = field(default_factory=dict)
+    real_object_context_floor: float = 0.20
+    realistic_direct_floor: float = 1.01
+    realistic_context_floor: float = 1.01
+    photo_bg_direct_floor: float = 0.65
+    photo_bg_context_floor: float = 1.01
+    photo_bg_require_weak_subject: bool = True
+    cosplay_context_floor: float = 1.01
+    photo_signal_strict: bool = True
+    figure_floor: float = 0.30
+    figure_direct_floor: float = 0.80
+    figure_siglip_floor: float = 0.35
+    figure_use_all_real_siglip: bool = False
+    # Stage 3B: Memes, parodies & UI
+    meme_parody_floors: dict[str, float] = field(default_factory=dict)
+    ui_floors: dict[str, float] = field(default_factory=dict)
+    protect_fake_ui: bool = True
+    soft_ui_tags: set[str] = field(default_factory=set)
+    soft_ui_floor_high: float = 0.75
+    soft_ui_floor_base: float = 0.55
+    # Stage 3B: Schedule/Promo & Text-heavy
+    promo_siglip_floor: float = 0.12
+    promo_text_floor: float = 0.70
+    text_heavy_enabled: bool = False
+    text_heavy_lang_floor: float = 0.55
+    text_heavy_sparse_lang_floor: float = 0.80
+    text_heavy_sparse_max_tags: int = 14
+    text_heavy_comm_floor: float = 0.35
+    text_heavy_trans_floor: float = 0.40
+    # Stage 3B: Drafts / Sketches / Monochrome
+    draft_floors: dict[str, float] = field(default_factory=dict)
+    # Stage 3B: Crops, grids, diagrams, silhouettes
+    head_out_no_face_floor: float = 0.65
+    head_out_any_floor: float = 1.01
+    crop_tag_floors: dict[str, float] = field(default_factory=dict)
+    png_grid_bg_floor: float = 0.60
+    png_grid_portrait_floor: float = 0.50
+    png_grid_body_max: float = 0.20
+    png_grid_require_portrait: bool = True
+    wide_header_ratio: float = 1.80
+    wide_header_portrait_floor: float = 0.55
+    wide_header_body_max: float = 0.20
+    wide_header_require_bg_or_closeup: bool = True
+    closeup_crop_enabled: bool = False
+    roster_6plus_floor: float = 0.50
+    roster_4girls_floor: float = 0.85
+    roster_char_name_floor: float = 0.35
+    roster_upper_body_max: float = 0.30
+    roster_mv_enabled: bool = False
+    diagram_arrow_floor: float = 0.50
+    diagram_simple_bg_floor: float = 0.40
+    silhouette_floor: float = 0.65
+    silhouette_simple_bg_floor: float = 0.50
+    silhouette_blank_eyes_floor: float = 0.30
+    silhouette_require_both: bool = True
+    # Stage 3B: SigLIP balance
+    siglip_ignored_keys: set[str] = field(default_factory=set)
+    siglip_fluff_keep_ratio: float = 0.85
+    siglip_best_keep_ratio: float = 1.0
+    siglip_fluff_sum_floor: float = 1.01
+    cg_override_irl_max: float = 0.90
+    cg_override_photo_bg_max: float = 0.50
+    cg_override_subj_min: float = 0.80
+    cg_override_tags_min: int = 8
+    cg_override_allow_keep_sum: bool = True
+    # Stage 3B: Subject & density gate
+    no_humans_floor: float = 0.35
+    min_confident_tags: int = 6
+    min_subject_conf: float = 0.45
+    min_keep_sum: float = 0.0
+
+
+def _build_strict_profile() -> TriageProfile:
+    """Returns the built-in strict 3-way (keep / comic / fluff) triage profile."""
+    return TriageProfile(
+        name="strict",
+        real_hard_floors=dict.fromkeys(EVA_REAL_FLUFF_TAGS, 0.28),
+        ui_floors=dict.fromkeys(EVA_UI_FLUFF_TAGS, 0.28),
+        soft_ui_tags=set(EVA_SOFT_FLUFF_TAGS),
+        draft_floors={
+            "lineart": 0.85,
+            "sketch": 0.70,
+            "monochrome": 0.85,
+            "greyscale": 0.85,
+            "wip": 0.85,
+        },
+        siglip_ignored_keys={"doll_or_figurine", "merch_on_desk"},
+    )
+
+
+def _build_loose_profile() -> TriageProfile:
+    """Returns the built-in loose multi-bucket (keep / truefluff / fluff) triage profile."""
+    return TriageProfile(
+        name="loose",
+        bucket_rejects=True,
+        use_truefluff=True,
+        comic_to_fluff_bucket=True,
+        s3a_fluff_sum=0.58,
+        s3a_realism_shortcircuit=True,
+        s3a_realism_fluff_sum=0.78,
+        s3a_realism_best=0.65,
+        ref_sheet_promo_max=0.20,
+        ref_sheet_fluff_sum_max=0.45,
+        ref_sheet_block_real_hard=True,
+        comic_blocker_max=0.25,
+        comic_eva_floor=0.24,
+        comic_siglip_floor=0.28,
+        comic_siglip_keep_ratio=0.55,
+        comic_dialogue_floor=0.22,
+        comic_dialogue_eva_floor=0.12,
+        comic_layout_mv_floor=0.22,
+        comic_layout_mono_floor=0.30,
+        real_hard_floors=dict(LOOSE_REAL_HARD_FLOORS),
+        real_object_floors=dict(LOOSE_REAL_OBJECT_FLOORS),
+        real_object_context_floor=0.20,
+        realistic_direct_floor=0.32,
+        realistic_context_floor=0.20,
+        photo_bg_direct_floor=0.45,
+        photo_bg_context_floor=0.30,
+        photo_bg_require_weak_subject=False,
+        cosplay_context_floor=0.25,
+        photo_signal_strict=False,
+        figure_floor=0.22,
+        figure_direct_floor=0.50,
+        figure_siglip_floor=0.20,
+        figure_use_all_real_siglip=True,
+        meme_parody_floors=dict(LOOSE_MEME_PARODY_FLOORS),
+        ui_floors=dict(LOOSE_UI_FLOORS),
+        protect_fake_ui=False,
+        soft_ui_tags=set(LOOSE_SOFT_UI_TAGS),
+        soft_ui_floor_high=0.50,
+        soft_ui_floor_base=0.35,
+        promo_siglip_floor=0.08,
+        promo_text_floor=0.45,
+        text_heavy_enabled=True,
+        draft_floors=dict(LOOSE_DRAFT_FLOORS),
+        head_out_no_face_floor=0.40,
+        head_out_any_floor=0.65,
+        crop_tag_floors=dict(LOOSE_CROP_TAG_FLOORS),
+        png_grid_bg_floor=0.45,
+        png_grid_portrait_floor=0.35,
+        png_grid_body_max=0.25,
+        png_grid_require_portrait=False,
+        wide_header_ratio=1.60,
+        wide_header_portrait_floor=0.40,
+        wide_header_body_max=0.25,
+        wide_header_require_bg_or_closeup=False,
+        closeup_crop_enabled=True,
+        roster_6plus_floor=0.40,
+        roster_4girls_floor=0.70,
+        roster_char_name_floor=0.25,
+        roster_upper_body_max=0.35,
+        roster_mv_enabled=True,
+        diagram_arrow_floor=0.35,
+        diagram_simple_bg_floor=0.30,
+        silhouette_floor=0.50,
+        silhouette_simple_bg_floor=0.40,
+        silhouette_blank_eyes_floor=0.25,
+        silhouette_require_both=False,
+        siglip_ignored_keys=set(),
+        siglip_fluff_keep_ratio=0.55,
+        siglip_best_keep_ratio=0.75,
+        siglip_fluff_sum_floor=0.38,
+        cg_override_irl_max=0.55,
+        cg_override_photo_bg_max=0.25,
+        cg_override_subj_min=0.88,
+        cg_override_tags_min=12,
+        cg_override_allow_keep_sum=False,
+        no_humans_floor=0.25,
+        min_confident_tags=8,
+        min_subject_conf=0.55,
+        min_keep_sum=0.30,
+    )
+
+
+BUILTIN_PROFILES = {
+    "strict": _build_strict_profile,
+    "loose": _build_loose_profile,
+}
+
+_STRICT_PROFILE_SINGLETON = _build_strict_profile()
+_PROFILE_FIELD_NAMES = {f.name for f in fields(TriageProfile) if f.name != "name"}
+
+
+def resolve_triage_profile(
+    profile_name: str,
+    toml_profiles: dict[str, object] | None = None,
+    *,
+    bucket_override: bool | None = None,
+) -> TriageProfile:
+    """Resolves a built-in or TOML-defined [triage.profiles.<name>] profile (with extends support)."""
+    target = (profile_name or "strict").strip().lower()
+    raw_profiles = {
+        str(k).strip().lower(): v for k, v in (toml_profiles or {}).items() if isinstance(v, dict)
+    }
+
+    chain: list[tuple[str, dict[str, object]]] = []
+    seen: set[str] = set()
+    curr = target
+    base_builtin = "strict"
+
+    while curr:
+        if curr in seen:
+            raise ValueError(f"Circular 'extends' chain detected in triage profile '{curr}'.")
+        seen.add(curr)
+
+        if curr in raw_profiles:
+            override = raw_profiles[curr]
+            chain.append((curr, override))
+            ext = str(override.get("extends") or "").strip().lower()
+            if ext:
+                curr = ext
+                continue
+            if curr in BUILTIN_PROFILES:
+                base_builtin = curr
+            break
+
+        if curr in BUILTIN_PROFILES:
+            base_builtin = curr
+            break
+
+        available = sorted(set(BUILTIN_PROFILES) | set(raw_profiles))
+        raise ValueError(
+            f"Unknown triage profile '{curr}'. Available profiles: {', '.join(available)}"
+        )
+
+    profile = BUILTIN_PROFILES[base_builtin]()
+    profile.name = target
+
+    for layer_name, layer in reversed(chain):
+        for raw_key, val in layer.items():
+            key = str(raw_key).strip().replace("-", "_")
+            if key in _PROFILE_CLI_KEYS:
+                continue
+            if key not in _PROFILE_FIELD_NAMES:
+                print(
+                    f"[WARNING] Unknown key '{raw_key}' in [triage.profiles.{layer_name}] (ignored)."
+                )
+                continue
+
+            cur_val = getattr(profile, key)
+            if isinstance(cur_val, dict):
+                if isinstance(val, dict):
+                    merged_dict = dict(cur_val)
+                    for tag_k, floor_v in val.items():
+                        tag_clean = str(tag_k).strip().lower()
+                        if floor_v is False or floor_v is None:
+                            merged_dict.pop(tag_clean, None)
+                        else:
+                            f_val = float(floor_v)
+                            if f_val <= 0.0:
+                                merged_dict.pop(tag_clean, None)
+                            else:
+                                merged_dict[tag_clean] = f_val
+                    setattr(profile, key, merged_dict)
+            elif isinstance(cur_val, set):
+                if isinstance(val, (list, tuple, set)):
+                    setattr(profile, key, {str(x).strip().lower() for x in val if str(x).strip()})
+            elif isinstance(cur_val, bool):
+                setattr(profile, key, bool(val))
+            elif isinstance(cur_val, int):
+                setattr(profile, key, int(val))
+            elif isinstance(cur_val, float):
+                setattr(profile, key, float(val))
+
+    if bucket_override is not None:
+        profile.bucket_rejects = bucket_override
+
+    return profile
+
+
+def _sanitize_bucket_name(raw: str) -> str:
+    """Normalizes a reason prefix or Danbooru tag (e.g. 'photo_(medium)') into a safe folder name."""
+    cleaned = raw.strip().lower().replace("(", "").replace(")", "")
+    cleaned = _BUCKET_CLEAN_RE.sub("_", cleaned).strip("_")
+    return cleaned or "other"
+
+
+def _resolve_bucket(verdict: "TriageVerdict") -> str:
+    """Derives the bucket folder name directly from the leading token of verdict.reason."""
+    token = verdict.reason.strip().split(" ", 1)[0]
+    return _sanitize_bucket_name(token)
+
+
+def _best_tag_hit(
+    raw_gens: dict[str, float],
+    floors: dict[str, float],
+) -> tuple[str, float] | None:
+    """Returns the highest-confidence (tag, score) meeting its floor, or None."""
+    hits = [(t, raw_gens[t]) for t, floor in floors.items() if raw_gens.get(t, 0.0) >= floor]
+    if not hits:
+        return None
+    return max(hits, key=lambda kv: kv[1])
 
 
 def _load_thumbnail_only_paths(target_dir: Path) -> set[str]:
@@ -342,7 +793,6 @@ def _find_downscaled_duplicates(
     if not candidates:
         return {}
 
-    # RGB pixel verification grouped by master (matching dedup-db precision)
     by_master: dict[Path, list[Path]] = defaultdict(list)
     for small_p, (_, master_p, _, _) in candidates.items():
         by_master[master_p].append(small_p)
@@ -386,10 +836,12 @@ def _scan_dir_media_no_deref(
     allowed_exts: set[str],
     fluff_dir: Path,
     comic_dir: Path,
+    truefluff_dir: Path | None = None,
 ) -> list[Path]:
     """Recursively lists media files via os.scandir without dereferencing symlinks."""
-    res_fluff = fluff_dir.resolve()
-    res_comic = comic_dir.resolve()
+    excluded = [fluff_dir.resolve(), comic_dir.resolve()]
+    if truefluff_dir is not None:
+        excluded.append(truefluff_dir.resolve())
     found: list[Path] = []
     stack = [base_dir]
 
@@ -403,7 +855,7 @@ def _scan_dir_media_no_deref(
                             continue
                         p = Path(entry.path)
                         p_abs = abs_no_follow(p)
-                        if p_abs.is_relative_to(res_fluff) or p_abs.is_relative_to(res_comic):
+                        if any(p_abs.is_relative_to(ex) for ex in excluded):
                             continue
                         stack.append(p)
                         continue
@@ -416,9 +868,15 @@ def _scan_dir_media_no_deref(
     return found
 
 
-def _run_mine_reso_fluff(base_dir: Path, fluff_dir: Path, comic_dir: Path, threads: int) -> None:
+def _run_mine_reso_fluff(
+    base_dir: Path,
+    fluff_dir: Path,
+    comic_dir: Path,
+    threads: int,
+    truefluff_dir: Path | None = None,
+) -> None:
     """Read-only scan that reports downscaled duplicate resolutions and longest-side caps."""
-    raw_images = _scan_dir_media_no_deref(base_dir, IMAGE_EXTS, fluff_dir, comic_dir)
+    raw_images = _scan_dir_media_no_deref(base_dir, IMAGE_EXTS, fluff_dir, comic_dir, truefluff_dir)
     all_images = [f for f in sort_paths_by_disk_order(raw_images) if f.is_file()]
 
     if not all_images:
@@ -493,7 +951,7 @@ class TriageVerdict:
     """Represents the routing decision and diagnostic data for a single media file."""
 
     file_path: Path
-    category: str  # 'KEEP', 'COMIC', or 'FLUFF'
+    category: str  # 'KEEP', 'COMIC', 'FLUFF', or 'TRUEFLUFF'
     stage: str
     reason: str
     siglip_scores: dict[str, float] = field(default_factory=dict)
@@ -595,53 +1053,141 @@ def _reset_triage_state(
     fluff_dir: Path,
     comic_dir: Path,
     delete_triage_sidecars: bool = True,
+    *,
+    truefluff_dir: Path | None = None,
 ) -> tuple[int, int]:
-    """Restores moved media from fluff_dir/comic_dir back to base_dir.
+    """Streaming os.scandir restore from -truefluff/-fluff/-comic (flat or bucketed) back to base_dir.
 
     When delete_triage_sidecars is False, '# Verdict:' sidecars are moved back and preserved
     so --retriage can re-evaluate rules without re-running GPU inference.
     """
     allowed_exts = IMAGE_EXTS | VIDEO_EXTS
     restored_files = 0
+    restored_dirs = 0
     removed_sidecars = 0
 
-    for side_dir in (fluff_dir, comic_dir):
-        if not side_dir.is_dir():
-            continue
+    def _move_fast(src: str, dst: str) -> None:
+        try:
+            os.replace(src, dst)
+        except OSError:
+            shutil.move(src, dst)
 
-        for f in sorted(side_dir.rglob("*")):
-            if not f.is_file() or f.suffix.lower() not in allowed_exts:
-                continue
-            rel = _safe_rel_path(f, side_dir)
-            dst = base_dir / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(f), str(dst))
-            restored_files += 1
+    side_dirs: list[Path] = []
+    for cand in (truefluff_dir, fluff_dir, comic_dir):
+        if cand is not None and cand != base_dir and cand not in side_dirs and cand.is_dir():
+            side_dirs.append(cand)
 
-            for cand_txt in (f.with_suffix(".txt"), f.with_name(f"{f.name}.txt")):
-                if cand_txt.is_file():
-                    if delete_triage_sidecars and _is_triage_sidecar(cand_txt):
-                        cand_txt.unlink()
-                        removed_sidecars += 1
-                    else:
-                        shutil.move(str(cand_txt), str(dst.parent / cand_txt.name))
+    with tqdm.tqdm(desc="Restoring files", unit="file", leave=False) as pbar:
 
-        for log_name in ("triage.log", "existing_fluff.log"):
-            log_file = side_dir / log_name
-            if log_file.is_file():
-                log_file.unlink()
+        def _restore_dir(src_dir: Path, dst_dir: Path, *, allow_dir_rename: bool) -> None:
+            nonlocal restored_files, restored_dirs, removed_sidecars
 
-        for d in sorted((p for p in side_dir.rglob("*") if p.is_dir()), reverse=True):
+            if allow_dir_rename and not delete_triage_sidecars and not os.path.exists(dst_dir):
+                os.makedirs(dst_dir.parent, exist_ok=True)
+                try:
+                    os.rename(src_dir, dst_dir)
+                    restored_dirs += 1
+                    pbar.set_postfix(whole_dirs=restored_dirs, refresh=False)
+                    return
+                except OSError:
+                    pass
+
+            made_dst = False
+            try:
+                with os.scandir(src_dir) as it:
+                    for entry in it:
+                        if entry.is_dir(follow_symlinks=False):
+                            _restore_dir(
+                                Path(entry.path),
+                                dst_dir / entry.name,
+                                allow_dir_rename=True,
+                            )
+                            continue
+                        if not (entry.is_file(follow_symlinks=False) or entry.is_symlink()):
+                            continue
+
+                        ext = os.path.splitext(entry.name)[1].lower()
+                        if ext in allowed_exts:
+                            if not made_dst:
+                                os.makedirs(dst_dir, exist_ok=True)
+                                made_dst = True
+                            _move_fast(entry.path, os.path.join(dst_dir, entry.name))
+                            restored_files += 1
+                            pbar.update(1)
+                        elif ext == ".txt":
+                            if delete_triage_sidecars and _is_triage_sidecar(Path(entry.path)):
+                                os.unlink(entry.path)
+                                removed_sidecars += 1
+                            else:
+                                if not made_dst:
+                                    os.makedirs(dst_dir, exist_ok=True)
+                                    made_dst = True
+                                _move_fast(entry.path, os.path.join(dst_dir, entry.name))
+                                pbar.update(1)
+            except OSError:
+                return
+
             with suppress(OSError):
-                d.rmdir()
-        with suppress(OSError):
-            side_dir.rmdir()
+                os.rmdir(src_dir)
+
+        for side_dir in side_dirs:
+            is_bucketed = (side_dir / LAYOUT_MARKER).is_file() or (
+                side_dir / LEGACY_LAYOUT_MARKER
+            ).is_file()
+            for meta_name in (
+                LAYOUT_MARKER,
+                LEGACY_LAYOUT_MARKER,
+                "triage.log",
+                "triage_summary.log",
+                "existing_fluff.log",
+            ):
+                with suppress(OSError):
+                    os.unlink(side_dir / meta_name)
+
+            if is_bucketed:
+                with os.scandir(side_dir) as it:
+                    for entry in it:
+                        if entry.is_dir(follow_symlinks=False):
+                            _restore_dir(Path(entry.path), base_dir, allow_dir_rename=False)
+                        elif entry.is_file(follow_symlinks=False) or entry.is_symlink():
+                            ext = os.path.splitext(entry.name)[1].lower()
+                            if ext in allowed_exts:
+                                _move_fast(entry.path, os.path.join(base_dir, entry.name))
+                                restored_files += 1
+                                pbar.update(1)
+                            elif ext == ".txt":
+                                if delete_triage_sidecars and _is_triage_sidecar(Path(entry.path)):
+                                    os.unlink(entry.path)
+                                    removed_sidecars += 1
+                                else:
+                                    _move_fast(entry.path, os.path.join(base_dir, entry.name))
+                                    pbar.update(1)
+                with suppress(OSError):
+                    os.rmdir(side_dir)
+            else:
+                _restore_dir(side_dir, base_dir, allow_dir_rename=False)
+
+    if restored_dirs:
+        print(f"  -> Instant-moved {restored_dirs:,} whole directory tree(s) via os.rename().")
 
     if delete_triage_sidecars:
-        for txt_file in base_dir.rglob("*.txt"):
-            if txt_file.is_file() and _is_triage_sidecar(txt_file):
-                txt_file.unlink()
-                removed_sidecars += 1
+        stack = [base_dir]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif (
+                            entry.is_file(follow_symlinks=False)
+                            and entry.name.lower().endswith(".txt")
+                            and _is_triage_sidecar(Path(entry.path))
+                        ):
+                            os.unlink(entry.path)
+                            removed_sidecars += 1
+            except OSError:
+                continue
 
     return restored_files, removed_sidecars
 
@@ -687,34 +1233,97 @@ def _collect_candidate_files(
     fluff_dir: Path,
     comic_dir: Path,
     include_triage_sidecars: bool = False,
+    *,
+    truefluff_dir: Path | None = None,
+    threads: int | None = None,
 ) -> tuple[list[Path], set[Path]]:
-    """Finds valid media files missing a non-triage .txt sidecar and returns (candidates, multi_stems)."""
+    """Single-pass os.scandir candidate collector with parallel '# Verdict:' checks and progress bars."""
     if not target_dir or not target_dir.is_dir():
         return [], set()
 
-    raw_media = _scan_dir_media_no_deref(target_dir, allowed_exts, fluff_dir, comic_dir)
-    stem_counts = Counter(f.with_suffix("") for f in raw_media)
-    multi_stems = {stem for stem, cnt in stem_counts.items() if cnt > 1}
+    excluded = [fluff_dir.resolve(), comic_dir.resolve()]
+    if truefluff_dir is not None:
+        excluded.append(truefluff_dir.resolve())
+
+    worker_threads = threads or max(1, (os.cpu_count() or 1) // 2)
     candidates: list[Path] = []
+    to_check_sidecar: list[tuple[Path, Path]] = []
+    multi_stems: set[Path] = set()
+    stack = [target_dir]
 
-    for f in raw_media:
-        has_sibling = f.with_suffix("") in multi_stems
-        full_txt = f.with_name(f"{f.name}.txt")
-        stem_txt = f.with_suffix(".txt")
+    with tqdm.tqdm(desc="Scanning media", unit="file", leave=False) as pbar:
+        while stack:
+            cur = stack.pop()
+            dir_media: list[tuple[Path, str]] = []
+            dir_txts: set[str] = set()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name == "thumbnails":
+                                continue
+                            p = Path(entry.path)
+                            p_abs = abs_no_follow(p)
+                            if any(p_abs.is_relative_to(ex) for ex in excluded):
+                                continue
+                            stack.append(p)
+                            continue
 
-        if full_txt.exists():
-            if not (include_triage_sidecars and _is_triage_sidecar(full_txt)):
+                        if not entry.is_file(follow_symlinks=False) and (
+                            not entry.is_symlink() or not os.path.isfile(entry.path)
+                        ):
+                            continue
+
+                        stem, ext = os.path.splitext(entry.name)
+                        ext_low = ext.lower()
+                        if ext_low == ".txt":
+                            dir_txts.add(entry.name)
+                        elif ext_low in allowed_exts:
+                            dir_media.append((Path(entry.path), stem))
+            except OSError:
                 continue
-        elif (
-            not has_sibling
-            and stem_txt.exists()
-            and not (include_triage_sidecars and _is_triage_sidecar(stem_txt))
-        ):
-            continue
 
-        candidates.append(f)
+            if not dir_media:
+                continue
 
-    return [f for f in sort_paths_by_disk_order(candidates) if f.is_file()], multi_stems
+            pbar.update(len(dir_media))
+            stem_counts = Counter(stem for _, stem in dir_media)
+            dir_multi = {stem for stem, cnt in stem_counts.items() if cnt > 1}
+            for stem in dir_multi:
+                multi_stems.add(cur / stem)
+
+            for f, stem in dir_media:
+                has_sibling = stem in dir_multi
+                full_name = f"{f.name}.txt"
+                stem_name = f"{stem}.txt"
+
+                if full_name in dir_txts:
+                    if include_triage_sidecars:
+                        to_check_sidecar.append((f, f.with_name(full_name)))
+                elif not has_sibling and stem_name in dir_txts:
+                    if include_triage_sidecars:
+                        to_check_sidecar.append((f, f.with_name(stem_name)))
+                else:
+                    candidates.append(f)
+
+    if to_check_sidecar:
+
+        def _check_one(item: tuple[Path, Path]) -> Path | None:
+            media_p, txt_p = item
+            return media_p if _is_triage_sidecar(txt_p) else None
+
+        with ThreadPoolExecutor(max_workers=worker_threads) as pool:
+            for matched in tqdm.tqdm(
+                pool.map(_check_one, to_check_sidecar, chunksize=128),
+                total=len(to_check_sidecar),
+                desc="Checking sidecars",
+                unit="file",
+                leave=False,
+            ):
+                if matched is not None:
+                    candidates.append(matched)
+
+    return sort_paths_by_disk_order(candidates), multi_stems
 
 
 def _get_cached_tagged_hashes(
@@ -1053,13 +1662,19 @@ class DualTriageEngine:
 def _check_stage3a_siglip_fluff(
     src_path: Path,
     siglip_frames: list[dict[str, float]],
+    *,
+    profile: TriageProfile | None = None,
+    allow_shortcircuit: bool = True,
 ) -> tuple[TriageVerdict | None, dict[str, float]]:
-    """Short-circuits obvious non-art in Stage 3A only when SigLIP fluff confidence is decisive (>= 0.65)."""
+    """Computes averaged SigLIP scores and optionally short-circuits decisive Stage 3A fluff."""
     avg_siglip = {
         k: sum(f[k] for f in siglip_frames) / len(siglip_frames) for k in siglip_frames[0]
     }
     sorted_siglip = dict(sorted(avg_siglip.items(), key=lambda kv: kv[1], reverse=True))
+    if not allow_shortcircuit:
+        return None, sorted_siglip
 
+    prof = profile or _STRICT_PROFILE_SINGLETON
     best_keep_key = max(SIGLIP_KEEP_PROMPTS, key=lambda k: avg_siglip[k])
     best_keep_val = avg_siglip[best_keep_key]
     keep_sum = sum(avg_siglip[k] for k in SIGLIP_KEEP_PROMPTS)
@@ -1071,14 +1686,19 @@ def _check_stage3a_siglip_fluff(
     best_fluff_val = avg_siglip[best_fluff_key]
     fluff_sum = sum(avg_siglip[k] for k in SIGLIP_FLUFF_PROMPTS)
 
-    # Only short-circuit in Stage 3A when fluff probability mass is high (>= 0.65) and beats keep & comic;
-    # doll_or_figurine and irl_photo always advance to Stage 3B so EVA02 can separate photos from stylized art.
-    if (
-        fluff_sum >= 0.65
-        and best_fluff_val > best_keep_val
-        and best_fluff_val > best_comic_val
-        and best_fluff_key not in {"doll_or_figurine", "irl_photo", "merch_on_desk"}
-    ):
+    if best_fluff_val <= best_keep_val or best_fluff_val <= best_comic_val:
+        return None, sorted_siglip
+
+    if best_fluff_key in SIGLIP_REALISM_KEYS:
+        triggered = (
+            prof.s3a_realism_shortcircuit
+            and fluff_sum >= prof.s3a_realism_fluff_sum
+            and best_fluff_val >= prof.s3a_realism_best
+        )
+    else:
+        triggered = fluff_sum >= prof.s3a_fluff_sum
+
+    if triggered:
         return (
             TriageVerdict(
                 src_path,
@@ -1123,7 +1743,7 @@ def _build_import_tags_and_raw_maps(
     return import_tags, preds.char_scores, preds.gen_scores, preds.rating_scores
 
 
-def _classify_stage3b_verdict(
+def _classify_stage3b_conservative(
     src_path: Path,
     sorted_siglip: dict[str, float],
     raw_chars: dict[str, float],
@@ -1131,21 +1751,16 @@ def _classify_stage3b_verdict(
     raw_ratings: dict[str, float],
     import_tags: list[str],
     gen_threshold: float,
-    aspect_ratio: float = 1.0,
-    conservative: bool = False,
 ) -> TriageVerdict:
-    """Applies EVA02 + SigLIP rules on Stage 3A survivors to classify KEEP, COMIC, or FLUFF."""
+    """Conservative DB-safe Stage 3B classifier used by triage-db."""
     best_keep_key = max(SIGLIP_KEEP_PROMPTS, key=lambda k: sorted_siglip[k])
     best_keep_val = sorted_siglip[best_keep_key]
     keep_sum = sum(sorted_siglip[k] for k in SIGLIP_KEEP_PROMPTS)
-
-    best_comic_val = max(sorted_siglip[k] for k in SIGLIP_COMIC_PROMPTS)
 
     best_fluff_key = max(SIGLIP_FLUFF_PROMPTS, key=lambda k: sorted_siglip[k])
     best_fluff_val = sorted_siglip[best_fluff_key]
     fluff_sum = sum(sorted_siglip[k] for k in SIGLIP_FLUFF_PROMPTS)
 
-    # 1. Reference Sheet Protection (when not a commission price menu or UI screenshot)
     is_ref_sheet = (
         raw_gens.get("reference_sheet", 0.0) >= 0.35
         or sorted_siglip.get("reference_sheet", 0.0) >= 0.35
@@ -1163,46 +1778,14 @@ def _classify_stage3b_verdict(
             import_tags,
         )
 
-    # 2. Comic / 4koma / Manga Routing (staging only; conservative DB triage evaluates them via normal fluff rules)
-    if not conservative:
-        danbooru_comic_conf = max((raw_gens.get(t, 0.0) for t in COMIC_DANBOORU_TAGS), default=0.0)
-        comic_blocker_conf = max((raw_gens.get(t, 0.0) for t in COMIC_BLOCKER_TAGS), default=0.0)
-        has_dialogue = (
-            raw_gens.get("speech_bubble", 0.0) >= 0.28
-            or raw_gens.get("thought_bubble", 0.0) >= 0.28
-        )
-        has_comic_layout = (
-            raw_gens.get("multiple_views", 0.0) >= 0.25
-            or raw_gens.get("monochrome", 0.0) >= 0.35
-            or raw_gens.get("greyscale", 0.0) >= 0.35
-        )
-        if comic_blocker_conf < 0.22 and (
-            danbooru_comic_conf >= 0.30
-            or (best_comic_val >= 0.35 and best_comic_val >= best_keep_val * 0.70)
-            or (has_dialogue and (danbooru_comic_conf >= 0.15 or has_comic_layout))
-        ):
-            return TriageVerdict(
-                src_path,
-                "COMIC",
-                "Stage 3B (Comic)",
-                f"comic_or_manga (eva_comic={danbooru_comic_conf:.2f}, siglip_comic={best_comic_val:.2f})",
-                sorted_siglip,
-                raw_chars,
-                raw_gens,
-                raw_ratings,
-                import_tags,
-            )
-
     has_face_anchor = any(raw_gens.get(t, 0.0) >= gen_threshold for t in VISIBLE_FACE_ANCHOR_TAGS)
     subject_conf = max((raw_gens.get(t, 0.0) for t in CORE_SUBJECT_TAGS), default=0.0)
     confident_gen_count = sum(1 for v in raw_gens.values() if v >= gen_threshold)
     photo_bg_conf = raw_gens.get("photo_background", 0.0)
     is_fake_ui_art = any(raw_gens.get(t, 0.0) >= 0.15 for t in FAKE_SCREENSHOT_TAGS)
 
-    # 3. EVA02 Hard & Soft Fluff Tags (IRL Photos, Merch, and Non-Parody UI/Screenshots)
-    real_fluff_floor = 0.45 if conservative else 0.28
     real_fluff_hits = [
-        (t, raw_gens[t]) for t in EVA_REAL_FLUFF_TAGS if raw_gens.get(t, 0.0) >= real_fluff_floor
+        (t, raw_gens[t]) for t in EVA_REAL_FLUFF_TAGS if raw_gens.get(t, 0.0) >= 0.45
     ]
     if real_fluff_hits:
         fluff_tag, fluff_conf = max(real_fluff_hits, key=lambda kv: kv[1])
@@ -1218,14 +1801,9 @@ def _classify_stage3b_verdict(
             import_tags,
         )
 
-    # Protect drawn fake screenshots / phone UIs / game parodies (and drawn characters in conservative mode)
-    allow_ui_fluff = not is_fake_ui_art and (
-        not conservative or (subject_conf < 0.60 and not has_face_anchor)
-    )
-    if allow_ui_fluff:
-        ui_fluff_floor = 0.55 if conservative else 0.28
+    if not is_fake_ui_art and subject_conf < 0.60 and not has_face_anchor:
         ui_fluff_hits = [
-            (t, raw_gens[t]) for t in EVA_UI_FLUFF_TAGS if raw_gens.get(t, 0.0) >= ui_fluff_floor
+            (t, raw_gens[t]) for t in EVA_UI_FLUFF_TAGS if raw_gens.get(t, 0.0) >= 0.55
         ]
         if ui_fluff_hits:
             fluff_tag, fluff_conf = max(ui_fluff_hits, key=lambda kv: kv[1])
@@ -1254,27 +1832,6 @@ def _classify_stage3b_verdict(
             import_tags,
         )
 
-    if not conservative:
-        soft_fluff_floor = 0.75 if keep_sum >= 0.85 else 0.55
-        soft_fluff_hits = [
-            (t, raw_gens[t])
-            for t in EVA_SOFT_FLUFF_TAGS
-            if raw_gens.get(t, 0.0) >= soft_fluff_floor
-        ]
-        if soft_fluff_hits:
-            fluff_tag, fluff_conf = max(soft_fluff_hits, key=lambda kv: kv[1])
-            return TriageVerdict(
-                src_path,
-                "FLUFF",
-                "Stage 3B (EVA02)",
-                f"eva_soft_fluff_tag ({fluff_tag}={fluff_conf:.2f})",
-                sorted_siglip,
-                raw_chars,
-                raw_gens,
-                raw_ratings,
-                import_tags,
-            )
-
     fig_conf = raw_gens.get("figure", 0.0)
     is_bar_censored = raw_gens.get("bar_censor", 0.0) >= 0.30
     is_censored_cg = (
@@ -1289,17 +1846,11 @@ def _classify_stage3b_verdict(
         or raw_gens.get("realistic", 0.0) >= 0.35
         or raw_gens.get("photorealistic", 0.0) >= 0.25
     )
-    fig_floor = 0.50 if conservative else 0.30
-    fig_confirmed = (
-        (has_photo_signal or sorted_siglip.get("doll_or_figurine", 0.0) >= 0.50)
-        if conservative
-        else (
-            fig_conf >= 0.80
-            or has_photo_signal
-            or sorted_siglip.get("doll_or_figurine", 0.0) >= 0.35
-        )
-    )
-    if not is_censored_cg and fig_conf >= fig_floor and fig_confirmed:
+    if (
+        not is_censored_cg
+        and fig_conf >= 0.50
+        and (has_photo_signal or sorted_siglip.get("doll_or_figurine", 0.0) >= 0.50)
+    ):
         return TriageVerdict(
             src_path,
             "FLUFF",
@@ -1312,40 +1863,11 @@ def _classify_stage3b_verdict(
             import_tags,
         )
 
-    # Rough sketch / WIP filter (staging only; disabled in conservative DB triage)
-    if not conservative:
-        draft_checks = (
-            ("lineart", 0.85),
-            ("sketch", 0.70),
-            ("monochrome", 0.85),
-            ("greyscale", 0.85),
-            ("wip", 0.85),
-        )
-        draft_hits = [
-            (t, raw_gens[t]) for t, floor in draft_checks if raw_gens.get(t, 0.0) >= floor
-        ]
-        if draft_hits:
-            d_tag, d_conf = max(draft_hits, key=lambda kv: kv[1])
-            return TriageVerdict(
-                src_path,
-                "FLUFF",
-                "Stage 3B (EVA02)",
-                f"eva_sketch_fluff ({d_tag}={d_conf:.2f})",
-                sorted_siglip,
-                raw_chars,
-                raw_gens,
-                raw_ratings,
-                import_tags,
-            )
-
-    # 4. Schedule Banners, Roster Grids, Diagram Arrows & Silhouette Memes
     max_text_lang = max((raw_gens.get(t, 0.0) for t in TEXT_LANG_TAGS), default=0.0)
-    promo_floor = 0.40 if conservative else 0.12
-    text_floor = 0.75 if conservative else 0.70
     if (
         not is_fake_ui_art
-        and sorted_siglip.get("promo_or_price_sheet", 0.0) >= promo_floor
-        and max_text_lang >= text_floor
+        and sorted_siglip.get("promo_or_price_sheet", 0.0) >= 0.40
+        and max_text_lang >= 0.75
     ):
         return TriageVerdict(
             src_path,
@@ -1359,164 +1881,20 @@ def _classify_stage3b_verdict(
             import_tags,
         )
 
-    if not conservative:
-        if (raw_gens.get("6+girls", 0.0) >= 0.50 and raw_gens.get("6+boys", 0.0) >= 0.50) or (
-            raw_gens.get("4girls", 0.0) >= 0.85
-            and raw_gens.get("character_name", 0.0) >= 0.35
-            and raw_gens.get("upper_body", 0.0) < 0.30
-        ):
-            return TriageVerdict(
-                src_path,
-                "FLUFF",
-                "Stage 3B (RosterGrid)",
-                f"character_roster_or_icon_grid (4girls={raw_gens.get('4girls', 0.0):.2f}, 6+girls={raw_gens.get('6+girls', 0.0):.2f})",
-                sorted_siglip,
-                raw_chars,
-                raw_gens,
-                raw_ratings,
-                import_tags,
-            )
-
-        if (
-            raw_gens.get("arrow_(symbol)", 0.0) >= 0.50
-            and raw_gens.get("simple_background", 0.0) >= 0.40
-        ):
-            return TriageVerdict(
-                src_path,
-                "FLUFF",
-                "Stage 3B (Diagram)",
-                f"diagram_or_comparison_arrows (arrow={raw_gens.get('arrow_(symbol)', 0.0):.2f})",
-                sorted_siglip,
-                raw_chars,
-                raw_gens,
-                raw_ratings,
-                import_tags,
-            )
-
-        if (
-            raw_gens.get("silhouette", 0.0) >= 0.65
-            and raw_gens.get("simple_background", 0.0) >= 0.50
-            and raw_gens.get("blank_eyes", 0.0) >= 0.30
-        ):
-            return TriageVerdict(
-                src_path,
-                "FLUFF",
-                "Stage 3B (Silhouette)",
-                f"silhouette_doodle (silhouette={raw_gens.get('silhouette', 0.0):.2f}, blank_eyes={raw_gens.get('blank_eyes', 0.0):.2f})",
-                sorted_siglip,
-                raw_chars,
-                raw_gens,
-                raw_ratings,
-                import_tags,
-            )
-
-    # 5. Headless Teaser Crop, PNG Grid Cutout & Wide Header Banner Rules (staging only)
-    if not conservative:
-        head_out_conf = raw_gens.get("head_out_of_frame", 0.0)
-        if not has_face_anchor and head_out_conf >= 0.65:
-            return TriageVerdict(
-                src_path,
-                "FLUFF",
-                "Stage 3B (Crop)",
-                f"disembodied_crop (head_out_of_frame={head_out_conf:.2f}, no_face_anchor)",
-                sorted_siglip,
-                raw_chars,
-                raw_gens,
-                raw_ratings,
-                import_tags,
-            )
-
-        body_framing_conf = max(
-            raw_gens.get("upper_body", 0.0),
-            raw_gens.get("full_body", 0.0),
-            raw_gens.get("cowboy_shot", 0.0),
-            raw_gens.get("lower_body", 0.0),
-        )
-
-        if (
-            raw_gens.get("checkered_background", 0.0) >= 0.60
-            and raw_gens.get("portrait", 0.0) >= 0.50
-            and body_framing_conf < 0.20
-        ):
-            return TriageVerdict(
-                src_path,
-                "FLUFF",
-                "Stage 3B (Crop)",
-                f"png_grid_head_crop (checkered_bg={raw_gens.get('checkered_background', 0.0):.2f}, portrait={raw_gens.get('portrait', 0.0):.2f})",
-                sorted_siglip,
-                raw_chars,
-                raw_gens,
-                raw_ratings,
-                import_tags,
-            )
-
-        if (
-            aspect_ratio >= 1.80
-            and raw_gens.get("portrait", 0.0) >= 0.55
-            and body_framing_conf < 0.20
-            and (
-                raw_gens.get("simple_background", 0.0) >= 0.50
-                or raw_gens.get("close-up", 0.0) >= 0.20
-            )
-        ):
-            return TriageVerdict(
-                src_path,
-                "FLUFF",
-                "Stage 3B (Crop)",
-                f"wide_header_face_crop (w/h={aspect_ratio:.2f}, portrait={raw_gens.get('portrait', 0.0):.2f})",
-                sorted_siglip,
-                raw_chars,
-                raw_gens,
-                raw_ratings,
-                import_tags,
-            )
-
-    # 6. SigLIP Combined Fluff vs Keep Balance
-    has_stylized_art_signal = (
-        has_face_anchor
-        or raw_gens.get("chromatic_aberration", 0.0) >= 0.20
-        or raw_gens.get("anime_coloring", 0.0) >= 0.25
-        or raw_gens.get("flat_color", 0.0) >= 0.30
-        or keep_sum >= 0.08
-    )
-    is_strong_cg_override = best_fluff_key == "irl_photo" and (
-        is_bar_censored
-        or (
-            not has_photo_signal
-            and photo_bg_conf < 0.50
-            and subject_conf >= 0.80
-            and confident_gen_count >= (3 if conservative else 8)
-            and has_stylized_art_signal
-            and best_fluff_val < 0.90
-        )
-    )
     is_drawn_ui_override = (
         best_fluff_key in {"ui_screenshot", "social_media_or_chat", "game_roster_or_menu"}
         and not has_photo_signal
         and photo_bg_conf < 0.50
         and (
             is_fake_ui_art
-            or (
-                conservative
-                and subject_conf >= 0.75
-                and (has_face_anchor or confident_gen_count >= 10)
-            )
+            or (subject_conf >= 0.75 and (has_face_anchor or confident_gen_count >= 10))
         )
     )
-    ignored_siglip_keys = (
-        {"doll_or_figurine", "merch_on_desk", "irl_photo"}
-        if conservative
-        else {"doll_or_figurine", "merch_on_desk"}
-    )
-    siglip_fluff_triggered = (
-        (fluff_sum >= 0.75 and best_fluff_val >= 0.50 and best_fluff_val > best_keep_val)
-        if conservative
-        else (fluff_sum >= keep_sum * 0.85 or best_fluff_val > best_keep_val)
-    )
     if (
-        siglip_fluff_triggered
-        and best_fluff_key not in ignored_siglip_keys
-        and not is_strong_cg_override
+        fluff_sum >= 0.75
+        and best_fluff_val >= 0.50
+        and best_fluff_val > best_keep_val
+        and best_fluff_key not in SIGLIP_REALISM_KEYS
         and not is_drawn_ui_override
     ):
         return TriageVerdict(
@@ -1531,22 +1909,8 @@ def _classify_stage3b_verdict(
             import_tags,
         )
 
-    # 7. Minimum Booru Subject & Feature Density Gate
     no_humans_conf = raw_gens.get("no_humans", 0.0)
-    weak_subject = (
-        (confident_gen_count < 3 and subject_conf < 0.25 and keep_sum < 0.30)
-        if conservative
-        else (
-            confident_gen_count < 6
-            or subject_conf < 0.45
-            or (
-                no_humans_conf >= 0.35
-                and raw_gens.get("furry", 0.0) < 0.35
-                and raw_gens.get("pokemon_(creature)", 0.0) < 0.35
-            )
-        )
-    )
-    if weak_subject:
+    if confident_gen_count < 3 and subject_conf < 0.25 and keep_sum < 0.30:
         return TriageVerdict(
             src_path,
             "FLUFF",
@@ -1572,15 +1936,529 @@ def _classify_stage3b_verdict(
     )
 
 
+def _classify_stage3b_verdict(
+    src_path: Path,
+    sorted_siglip: dict[str, float],
+    raw_chars: dict[str, float],
+    raw_gens: dict[str, float],
+    raw_ratings: dict[str, float],
+    import_tags: list[str],
+    gen_threshold: float,
+    aspect_ratio: float = 1.0,
+    conservative: bool = False,
+    profile: TriageProfile | None = None,
+) -> TriageVerdict:
+    """Applies EVA02 + SigLIP rules using the active TriageProfile (or conservative DB-safe rules)."""
+    if conservative:
+        return _classify_stage3b_conservative(
+            src_path,
+            sorted_siglip,
+            raw_chars,
+            raw_gens,
+            raw_ratings,
+            import_tags,
+            gen_threshold,
+        )
+
+    prof = profile or _STRICT_PROFILE_SINGLETON
+    tag_buckets = prof.bucket_rejects
+
+    best_keep_key = max(SIGLIP_KEEP_PROMPTS, key=lambda k: sorted_siglip[k])
+    best_keep_val = sorted_siglip[best_keep_key]
+    keep_sum = sum(sorted_siglip[k] for k in SIGLIP_KEEP_PROMPTS)
+
+    best_comic_val = max(sorted_siglip[k] for k in SIGLIP_COMIC_PROMPTS)
+
+    best_fluff_key = max(SIGLIP_FLUFF_PROMPTS, key=lambda k: sorted_siglip[k])
+    best_fluff_val = sorted_siglip[best_fluff_key]
+    fluff_sum = sum(sorted_siglip[k] for k in SIGLIP_FLUFF_PROMPTS)
+
+    irl_score = sorted_siglip.get("irl_photo", 0.0)
+    doll_score = sorted_siglip.get("doll_or_figurine", 0.0)
+    merch_score = sorted_siglip.get("merch_on_desk", 0.0)
+    promo_score = sorted_siglip.get("promo_or_price_sheet", 0.0)
+    max_real_siglip = max(irl_score, doll_score, merch_score)
+
+    has_face_anchor = any(raw_gens.get(t, 0.0) >= gen_threshold for t in VISIBLE_FACE_ANCHOR_TAGS)
+    subject_conf = max((raw_gens.get(t, 0.0) for t in CORE_SUBJECT_TAGS), default=0.0)
+    confident_gen_count = sum(1 for v in raw_gens.values() if v >= gen_threshold)
+    photo_bg_conf = raw_gens.get("photo_background", 0.0)
+    realistic_conf = raw_gens.get("realistic", 0.0)
+    is_fake_ui_art = any(raw_gens.get(t, 0.0) >= 0.15 for t in FAKE_SCREENSHOT_TAGS)
+    max_text_lang = max((raw_gens.get(t, 0.0) for t in TEXT_LANG_TAGS), default=0.0)
+
+    def _verdict(category: str, stage: str, reason: str) -> TriageVerdict:
+        return TriageVerdict(
+            src_path,
+            category,
+            stage,
+            reason,
+            sorted_siglip,
+            raw_chars,
+            raw_gens,
+            raw_ratings,
+            import_tags,
+        )
+
+    # 1. Reference Sheet Protection
+    is_ref_sheet = (
+        raw_gens.get("reference_sheet", 0.0) >= prof.ref_sheet_eva_floor
+        or sorted_siglip.get("reference_sheet", 0.0) >= prof.ref_sheet_siglip_floor
+    )
+    has_ref_disqualifier = (
+        promo_score >= prof.ref_sheet_promo_max
+        or fluff_sum >= prof.ref_sheet_fluff_sum_max
+        or (
+            prof.ref_sheet_block_real_hard
+            and _best_tag_hit(raw_gens, prof.real_hard_floors) is not None
+        )
+    )
+    if is_ref_sheet and not has_ref_disqualifier:
+        return _verdict(
+            "KEEP",
+            "Stage 3B (RefSheet)",
+            f"reference_sheet (siglip={sorted_siglip.get('reference_sheet', 0.0):.2f}, eva={raw_gens.get('reference_sheet', 0.0):.2f})",
+        )
+
+    # 2. Comic / 4koma / Manga Routing
+    danbooru_comic_conf = max((raw_gens.get(t, 0.0) for t in COMIC_DANBOORU_TAGS), default=0.0)
+    comic_blocker_conf = max((raw_gens.get(t, 0.0) for t in COMIC_BLOCKER_TAGS), default=0.0)
+    has_dialogue = (
+        raw_gens.get("speech_bubble", 0.0) >= prof.comic_dialogue_floor
+        or raw_gens.get("thought_bubble", 0.0) >= prof.comic_dialogue_floor
+    )
+    has_comic_layout = (
+        raw_gens.get("multiple_views", 0.0) >= prof.comic_layout_mv_floor
+        or raw_gens.get("monochrome", 0.0) >= prof.comic_layout_mono_floor
+        or raw_gens.get("greyscale", 0.0) >= prof.comic_layout_mono_floor
+    )
+    if comic_blocker_conf < prof.comic_blocker_max and (
+        danbooru_comic_conf >= prof.comic_eva_floor
+        or (
+            best_comic_val >= prof.comic_siglip_floor
+            and best_comic_val >= best_keep_val * prof.comic_siglip_keep_ratio
+        )
+        or (
+            has_dialogue
+            and (danbooru_comic_conf >= prof.comic_dialogue_eva_floor or has_comic_layout)
+        )
+    ):
+        if prof.comic_to_fluff_bucket:
+            return _verdict(
+                "FLUFF",
+                "Stage 3B (Comic)",
+                f"comic (eva_comic={danbooru_comic_conf:.2f}, siglip_comic={best_comic_val:.2f})",
+            )
+        return _verdict(
+            "COMIC",
+            "Stage 3B (Comic)",
+            f"comic_or_manga (eva_comic={danbooru_comic_conf:.2f}, siglip_comic={best_comic_val:.2f})",
+        )
+
+    # 3. Realism, Photos, Cosplay, Merch & Figures
+    if hit := _best_tag_hit(raw_gens, prof.real_hard_floors):
+        tag, conf = hit
+        if tag_buckets:
+            return _verdict(
+                "FLUFF", "Stage 3B (Realism)", f"{tag} ({tag}={conf:.2f}, irl={irl_score:.2f})"
+            )
+        return _verdict("FLUFF", "Stage 3B (EVA02)", f"eva_fluff_tag ({tag}={conf:.2f})")
+
+    if realistic_conf >= prof.realistic_direct_floor or (
+        realistic_conf >= prof.realistic_context_floor
+        and (
+            max_real_siglip >= 0.18
+            or photo_bg_conf >= 0.18
+            or raw_gens.get("photo_(medium)", 0.0) >= 0.08
+            or raw_gens.get("cosplay", 0.0) >= 0.12
+        )
+    ):
+        return _verdict(
+            "FLUFF",
+            "Stage 3B (Realism)",
+            f"realistic (realistic={realistic_conf:.2f}, irl={irl_score:.2f}, photo_bg={photo_bg_conf:.2f})",
+        )
+
+    if prof.photo_bg_require_weak_subject:
+        photo_bg_hit = photo_bg_conf >= prof.photo_bg_direct_floor and (
+            subject_conf < 0.45 or (keep_sum < 0.15 and not has_face_anchor)
+        )
+    else:
+        photo_bg_hit = photo_bg_conf >= prof.photo_bg_direct_floor or (
+            photo_bg_conf >= prof.photo_bg_context_floor
+            and (max_real_siglip >= 0.15 or realistic_conf >= 0.15 or keep_sum < 0.55)
+        )
+    if photo_bg_hit:
+        if tag_buckets:
+            return _verdict(
+                "FLUFF",
+                "Stage 3B (Realism)",
+                f"photo_background (photo_background={photo_bg_conf:.2f}, subj={subject_conf:.2f}, irl={irl_score:.2f})",
+            )
+        return _verdict(
+            "FLUFF",
+            "Stage 3B (EVA02)",
+            f"eva_photo_fluff (photo_background={photo_bg_conf:.2f}, subj={subject_conf:.2f})",
+        )
+
+    has_real_context = (
+        max_real_siglip >= 0.18
+        or photo_bg_conf >= 0.18
+        or realistic_conf >= 0.20
+        or raw_gens.get("photo_(medium)", 0.0) >= 0.08
+        or raw_gens.get("real_life", 0.0) >= 0.10
+        or raw_gens.get("photorealistic", 0.0) >= 0.12
+    )
+
+    cosplay_conf = raw_gens.get("cosplay", 0.0)
+    if cosplay_conf >= prof.cosplay_context_floor and has_real_context:
+        return _verdict(
+            "FLUFF",
+            "Stage 3B (Realism)",
+            f"cosplay (cosplay={cosplay_conf:.2f}, irl={irl_score:.2f}, realistic={realistic_conf:.2f})",
+        )
+
+    if prof.real_object_floors and has_real_context:
+        obj_hits = [
+            (t, raw_gens[t])
+            for t in prof.real_object_floors
+            if raw_gens.get(t, 0.0) >= prof.real_object_context_floor
+        ]
+        if obj_hits:
+            obj_tag, obj_conf = max(obj_hits, key=lambda kv: kv[1])
+            return _verdict(
+                "FLUFF",
+                "Stage 3B (Realism)",
+                f"{obj_tag} ({obj_tag}={obj_conf:.2f}, real_siglip={max_real_siglip:.2f})",
+            )
+
+    fig_conf = raw_gens.get("figure", 0.0)
+    is_bar_censored = raw_gens.get("bar_censor", 0.0) >= 0.30
+    is_censored_cg = (
+        is_bar_censored
+        or raw_gens.get("mosaic_censoring", 0.0) >= 0.35
+        or raw_gens.get("censored", 0.0) >= 0.50
+    )
+    if prof.photo_signal_strict:
+        has_photo_signal = (
+            raw_gens.get("photo_(medium)", 0.0) >= 0.15
+            or raw_gens.get("real_life", 0.0) >= 0.15
+            or cosplay_conf >= 0.30
+            or realistic_conf >= 0.35
+            or raw_gens.get("photorealistic", 0.0) >= 0.25
+        )
+    else:
+        has_photo_signal = (
+            raw_gens.get("photo_(medium)", 0.0) >= 0.10
+            or raw_gens.get("real_life", 0.0) >= 0.10
+            or cosplay_conf >= 0.18
+            or realistic_conf >= 0.22
+            or raw_gens.get("photorealistic", 0.0) >= 0.15
+        )
+    fig_siglip_score = max_real_siglip if prof.figure_use_all_real_siglip else doll_score
+    if (
+        not is_censored_cg
+        and fig_conf >= prof.figure_floor
+        and (
+            fig_conf >= prof.figure_direct_floor
+            or has_photo_signal
+            or fig_siglip_score >= prof.figure_siglip_floor
+        )
+    ):
+        if tag_buckets:
+            return _verdict(
+                "FLUFF",
+                "Stage 3B (Realism)",
+                f"figure (figure={fig_conf:.2f}, doll={doll_score:.2f}, irl={irl_score:.2f})",
+            )
+        return _verdict(
+            "FLUFF",
+            "Stage 3B (EVA02)",
+            f"eva_figure_fluff (figure={fig_conf:.2f}, doll={doll_score:.2f})",
+        )
+
+    # 4. Memes, Parodies, Fake Screenshots & Edits
+    if prof.meme_parody_floors and (hit := _best_tag_hit(raw_gens, prof.meme_parody_floors)):
+        tag, conf = hit
+        return _verdict("FLUFF", "Stage 3B (Meme/Parody)", f"{tag} ({tag}={conf:.2f})")
+
+    # 5. UI, Screenshots & Soft UI Fluff
+    if (not prof.protect_fake_ui or not is_fake_ui_art) and (
+        hit := _best_tag_hit(raw_gens, prof.ui_floors)
+    ):
+        tag, conf = hit
+        if tag_buckets:
+            return _verdict("FLUFF", "Stage 3B (UI)", f"{tag} ({tag}={conf:.2f})")
+        return _verdict("FLUFF", "Stage 3B (EVA02)", f"eva_fluff_tag ({tag}={conf:.2f})")
+
+    if prof.soft_ui_tags:
+        soft_floor = prof.soft_ui_floor_high if keep_sum >= 0.85 else prof.soft_ui_floor_base
+        soft_hits = [
+            (t, raw_gens[t]) for t in prof.soft_ui_tags if raw_gens.get(t, 0.0) >= soft_floor
+        ]
+        if soft_hits:
+            tag, conf = max(soft_hits, key=lambda kv: kv[1])
+            if tag_buckets:
+                return _verdict("FLUFF", "Stage 3B (SoftUI)", f"{tag} ({tag}={conf:.2f})")
+            return _verdict("FLUFF", "Stage 3B (EVA02)", f"eva_soft_fluff_tag ({tag}={conf:.2f})")
+
+    # 6. Schedule/Promo Banners & Text-Heavy Images
+    if (
+        (not prof.protect_fake_ui or not is_fake_ui_art)
+        and promo_score >= prof.promo_siglip_floor
+        and max_text_lang >= prof.promo_text_floor
+    ):
+        return _verdict(
+            "FLUFF",
+            "Stage 3B (Schedule/Promo)",
+            f"schedule_or_promo_banner (promo={promo_score:.2f}, text={max_text_lang:.2f})",
+        )
+
+    if prof.text_heavy_enabled:
+        comm_req = raw_gens.get("commentary_request", 0.0)
+        trans_req = raw_gens.get("translation_request", 0.0)
+        if (
+            (
+                max_text_lang >= prof.text_heavy_lang_floor
+                and (
+                    raw_gens.get("text_focus", 0.0) >= 0.12
+                    or raw_gens.get("speech_bubble", 0.0) >= 0.18
+                    or raw_gens.get("thought_bubble", 0.0) >= 0.18
+                    or raw_gens.get("simple_background", 0.0) >= 0.45
+                    or raw_gens.get("white_background", 0.0) >= 0.50
+                    or comm_req >= 0.20
+                    or trans_req >= 0.22
+                    or subject_conf < 0.75
+                )
+            )
+            or (
+                max_text_lang >= prof.text_heavy_sparse_lang_floor
+                and confident_gen_count < prof.text_heavy_sparse_max_tags
+            )
+            or comm_req >= prof.text_heavy_comm_floor
+            or trans_req >= prof.text_heavy_trans_floor
+        ):
+            return _verdict(
+                "FLUFF",
+                "Stage 3B (Text)",
+                f"text_heavy (text={max_text_lang:.2f}, text_focus={raw_gens.get('text_focus', 0.0):.2f}, tags={confident_gen_count})",
+            )
+
+    # 7. Sketches, WIPs, Lineart & Monochrome
+    if prof.draft_floors and (hit := _best_tag_hit(raw_gens, prof.draft_floors)):
+        tag, conf = hit
+        if tag_buckets:
+            return _verdict("FLUFF", "Stage 3B (Draft)", f"{tag} ({tag}={conf:.2f})")
+        return _verdict("FLUFF", "Stage 3B (EVA02)", f"eva_sketch_fluff ({tag}={conf:.2f})")
+
+    # 8. Crops, Banners, Roster Grids, Diagrams & Silhouettes
+    head_out_conf = raw_gens.get("head_out_of_frame", 0.0)
+    if (
+        not has_face_anchor and head_out_conf >= prof.head_out_no_face_floor
+    ) or head_out_conf >= prof.head_out_any_floor:
+        return _verdict(
+            "FLUFF",
+            "Stage 3B (Crop)",
+            f"disembodied_crop (head_out_of_frame={head_out_conf:.2f}, face_anchor={has_face_anchor})",
+        )
+
+    if prof.crop_tag_floors and (hit := _best_tag_hit(raw_gens, prof.crop_tag_floors)):
+        tag, conf = hit
+        return _verdict("FLUFF", "Stage 3B (Crop)", f"{tag} ({tag}={conf:.2f})")
+
+    body_framing_conf = max(
+        raw_gens.get("upper_body", 0.0),
+        raw_gens.get("full_body", 0.0),
+        raw_gens.get("cowboy_shot", 0.0),
+        raw_gens.get("lower_body", 0.0),
+    )
+
+    if raw_gens.get("checkered_background", 0.0) >= prof.png_grid_bg_floor and (
+        (
+            raw_gens.get("portrait", 0.0) >= prof.png_grid_portrait_floor
+            and body_framing_conf < prof.png_grid_body_max
+        )
+        if prof.png_grid_require_portrait
+        else (
+            raw_gens.get("portrait", 0.0) >= prof.png_grid_portrait_floor
+            or body_framing_conf < prof.png_grid_body_max
+        )
+    ):
+        return _verdict(
+            "FLUFF",
+            "Stage 3B (Crop)",
+            f"png_grid_head_crop (checkered_bg={raw_gens.get('checkered_background', 0.0):.2f}, portrait={raw_gens.get('portrait', 0.0):.2f})",
+        )
+
+    if (
+        aspect_ratio >= prof.wide_header_ratio
+        and raw_gens.get("portrait", 0.0) >= prof.wide_header_portrait_floor
+        and body_framing_conf < prof.wide_header_body_max
+        and (
+            not prof.wide_header_require_bg_or_closeup
+            or raw_gens.get("simple_background", 0.0) >= 0.50
+            or raw_gens.get("close-up", 0.0) >= 0.20
+        )
+    ):
+        return _verdict(
+            "FLUFF",
+            "Stage 3B (Crop)",
+            f"wide_header_face_crop (w/h={aspect_ratio:.2f}, portrait={raw_gens.get('portrait', 0.0):.2f})",
+        )
+
+    if (
+        prof.closeup_crop_enabled
+        and (raw_gens.get("close-up", 0.0) >= 0.55 or raw_gens.get("portrait", 0.0) >= 0.60)
+        and body_framing_conf < 0.20
+        and (
+            aspect_ratio >= 1.50
+            or aspect_ratio <= 0.55
+            or raw_gens.get("simple_background", 0.0) >= 0.55
+            or raw_gens.get("out_of_frame", 0.0) >= 0.35
+        )
+    ):
+        return _verdict(
+            "FLUFF",
+            "Stage 3B (Crop)",
+            f"closeup_crop (close-up={raw_gens.get('close-up', 0.0):.2f}, portrait={raw_gens.get('portrait', 0.0):.2f}, w/h={aspect_ratio:.2f})",
+        )
+
+    if (
+        (
+            raw_gens.get("6+girls", 0.0) >= prof.roster_6plus_floor
+            and raw_gens.get("6+boys", 0.0) >= prof.roster_6plus_floor
+        )
+        or (
+            raw_gens.get("4girls", 0.0) >= prof.roster_4girls_floor
+            and raw_gens.get("character_name", 0.0) >= prof.roster_char_name_floor
+            and raw_gens.get("upper_body", 0.0) < prof.roster_upper_body_max
+        )
+        or (
+            prof.roster_mv_enabled
+            and raw_gens.get("multiple_views", 0.0) >= 0.55
+            and raw_gens.get("character_name", 0.0) >= 0.30
+        )
+    ):
+        return _verdict(
+            "FLUFF",
+            "Stage 3B (RosterGrid)",
+            f"character_roster_or_icon_grid (4girls={raw_gens.get('4girls', 0.0):.2f}, 6+girls={raw_gens.get('6+girls', 0.0):.2f})",
+        )
+
+    if (
+        raw_gens.get("arrow_(symbol)", 0.0) >= prof.diagram_arrow_floor
+        and raw_gens.get("simple_background", 0.0) >= prof.diagram_simple_bg_floor
+    ):
+        return _verdict(
+            "FLUFF",
+            "Stage 3B (Diagram)",
+            f"diagram_or_comparison_arrows (arrow={raw_gens.get('arrow_(symbol)', 0.0):.2f})",
+        )
+
+    if raw_gens.get("silhouette", 0.0) >= prof.silhouette_floor and (
+        (
+            raw_gens.get("simple_background", 0.0) >= prof.silhouette_simple_bg_floor
+            and raw_gens.get("blank_eyes", 0.0) >= prof.silhouette_blank_eyes_floor
+        )
+        if prof.silhouette_require_both
+        else (
+            raw_gens.get("simple_background", 0.0) >= prof.silhouette_simple_bg_floor
+            or raw_gens.get("blank_eyes", 0.0) >= prof.silhouette_blank_eyes_floor
+        )
+    ):
+        return _verdict(
+            "FLUFF",
+            "Stage 3B (Silhouette)",
+            f"silhouette_doodle (silhouette={raw_gens.get('silhouette', 0.0):.2f}, blank_eyes={raw_gens.get('blank_eyes', 0.0):.2f})",
+        )
+
+    # 9. SigLIP Combined Fluff vs Keep Balance
+    has_stylized_art_signal = (
+        has_face_anchor
+        or raw_gens.get("chromatic_aberration", 0.0) >= 0.20
+        or raw_gens.get("anime_coloring", 0.0) >= 0.25
+        or raw_gens.get("flat_color", 0.0) >= 0.30
+        or (prof.cg_override_allow_keep_sum and keep_sum >= 0.08)
+    )
+    is_strong_cg_override = best_fluff_key == "irl_photo" and (
+        is_bar_censored
+        or (
+            best_fluff_val < prof.cg_override_irl_max
+            and not has_photo_signal
+            and photo_bg_conf < prof.cg_override_photo_bg_max
+            and subject_conf >= prof.cg_override_subj_min
+            and confident_gen_count >= prof.cg_override_tags_min
+            and has_stylized_art_signal
+        )
+    )
+    is_drawn_ui_override = (
+        prof.protect_fake_ui
+        and best_fluff_key in {"ui_screenshot", "social_media_or_chat", "game_roster_or_menu"}
+        and not has_photo_signal
+        and photo_bg_conf < 0.50
+        and is_fake_ui_art
+    )
+    siglip_fluff_triggered = (
+        fluff_sum >= keep_sum * prof.siglip_fluff_keep_ratio
+        or best_fluff_val >= best_keep_val * prof.siglip_best_keep_ratio
+        or fluff_sum >= prof.siglip_fluff_sum_floor
+    )
+    if (
+        siglip_fluff_triggered
+        and best_fluff_key not in prof.siglip_ignored_keys
+        and not is_strong_cg_override
+        and not is_drawn_ui_override
+    ):
+        return _verdict(
+            "FLUFF",
+            "Stage 3B (SigLIP)",
+            f"{best_fluff_key} ({best_fluff_key}={best_fluff_val:.2f}, fluff_sum={fluff_sum:.2f} vs keep_sum={keep_sum:.2f})",
+        )
+
+    # 10. Minimum Booru Subject & Feature Density Gate
+    no_humans_conf = raw_gens.get("no_humans", 0.0)
+    if (
+        no_humans_conf >= prof.no_humans_floor
+        and raw_gens.get("furry", 0.0) < 0.35
+        and raw_gens.get("pokemon_(creature)", 0.0) < 0.35
+        and raw_gens.get("digimon_(creature)", 0.0) < 0.35
+    ):
+        reason_lbl = "no_humans" if tag_buckets else "weak_booru_subject"
+        return _verdict(
+            "FLUFF",
+            "Stage 3B (Density)",
+            f"{reason_lbl} (no_humans={no_humans_conf:.2f}, subj={subject_conf:.2f}, tags={confident_gen_count})",
+        )
+
+    if (
+        confident_gen_count < prof.min_confident_tags
+        or subject_conf < prof.min_subject_conf
+        or (prof.min_keep_sum > 0.0 and keep_sum < prof.min_keep_sum)
+    ):
+        return _verdict(
+            "FLUFF",
+            "Stage 3B (Density)",
+            f"weak_booru_subject (subj={subject_conf:.2f}, tags={confident_gen_count}, keep_sum={keep_sum:.2f})",
+        )
+
+    return _verdict(
+        "KEEP",
+        "Stage 3B (SigLIP+EVA02)",
+        f"{best_keep_key} ({best_keep_key}={best_keep_val:.2f}, subj={subject_conf:.2f}, tags={confident_gen_count})",
+    )
+
+
 def _write_unified_sidecar(
     target_media_path: Path,
     verdict: TriageVerdict,
     *,
     use_full_name: bool = False,
+    profile_name: str = "",
 ) -> None:
     """Writes the unified sidecar with commented diagnostic headers and the clean import tag line."""
+    prof_tag = f"[{profile_name}] " if profile_name else ""
     lines: list[str] = [
-        f"# Verdict: {verdict.category} | {verdict.stage} | {verdict.reason}",
+        f"# Verdict: {prof_tag}{verdict.category} | {verdict.stage} | {verdict.reason}",
     ]
 
     if verdict.siglip_scores:
@@ -1624,11 +2502,11 @@ def _shield_import_tags(tags: list[str]) -> list[str]:
 
 
 def _annotate_existing_verdict(verdict: TriageVerdict, existing_id: int | None) -> TriageVerdict:
-    """Attaches existing Shimmie2 post ID, annotates FLUFF/COMIC reasons, and shields KEEP AI tags."""
+    """Attaches existing Shimmie2 post ID, annotates rejected reasons, and shields KEEP AI tags."""
     if existing_id is None:
         return verdict
     verdict.existing_shimmie_id = existing_id
-    if verdict.category in {"FLUFF", "COMIC"}:
+    if verdict.category in {"TRUEFLUFF", "FLUFF", "COMIC"}:
         marker = f"existing_shimmie_id={existing_id}"
         if marker not in verdict.reason:
             verdict.reason = f"{verdict.reason} [{marker}]"
@@ -1649,26 +2527,57 @@ def _has_same_stem_media_sibling(media_path: Path) -> bool:
     return False
 
 
+def _ensure_layout_marker(side_dir: Path, marked_dirs: set[Path]) -> None:
+    """Writes .triage_bucketed_layout once inside a bucketed output root."""
+    if side_dir in marked_dirs:
+        return
+    side_dir.mkdir(parents=True, exist_ok=True)
+    marker = side_dir / LAYOUT_MARKER
+    if not marker.exists():
+        marker.write_text("bucketed_v1\n", encoding="utf-8")
+    marked_dirs.add(side_dir)
+
+
 def _route_file_and_sidecar(
     verdict: TriageVerdict,
     base_dir: Path,
     fluff_dir: Path,
     comic_dir: Path,
     *,
+    truefluff_dir: Path | None = None,
+    bucket_rejects: bool = False,
+    marked_dirs: set[Path] | None = None,
     has_sibling: bool = False,
-) -> None:
-    """Moves COMIC/FLUFF files to their mirrored side-directories and writes the unified .txt sidecar."""
+    profile_name: str = "",
+) -> str:
+    """Moves rejected/comic files to their mirrored (or bucketed) side-directories and writes sidecars."""
     src_path = verdict.file_path
-    if not src_path.exists():
-        return
+    if not (src_path.exists() or src_path.is_symlink()):
+        return ""
 
     if verdict.category == "KEEP":
-        _write_unified_sidecar(src_path, verdict, use_full_name=has_sibling)
-        return
+        _write_unified_sidecar(
+            src_path, verdict, use_full_name=has_sibling, profile_name=profile_name
+        )
+        return ""
 
-    dest_root = comic_dir if verdict.category == "COMIC" else fluff_dir
+    if verdict.category == "TRUEFLUFF":
+        dest_root = truefluff_dir if truefluff_dir is not None else fluff_dir
+    elif verdict.category == "COMIC":
+        dest_root = comic_dir
+    else:
+        dest_root = fluff_dir
+
     rel_path = _safe_rel_path(src_path, base_dir)
-    dst_path = dest_root / rel_path
+    if bucket_rejects:
+        bucket = _resolve_bucket(verdict)
+        if marked_dirs is not None:
+            _ensure_layout_marker(dest_root, marked_dirs)
+        dst_path = dest_root / bucket / rel_path
+    else:
+        bucket = ""
+        dst_path = dest_root / rel_path
+
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     use_full_name = has_sibling or _has_same_stem_media_sibling(dst_path)
     shutil.move(str(src_path), str(dst_path))
@@ -1681,106 +2590,193 @@ def _route_file_and_sidecar(
     if old_sidecar.is_file() and _is_triage_sidecar(old_sidecar) and not has_sibling:
         old_sidecar.unlink()
 
-    _write_unified_sidecar(dst_path, verdict, use_full_name=use_full_name)
+    _write_unified_sidecar(
+        dst_path, verdict, use_full_name=use_full_name, profile_name=profile_name
+    )
+    return bucket
 
 
-def _write_triage_log(
-    log_path: Path,
-    base_dir: Path,
-    fluff_dir: Path,
-    comic_dir: Path,
-    total_scanned: int,
-    kept_stage1: int,
-    verdicts: list[TriageVerdict],
-    dry_run: bool,
-) -> None:
-    """Writes the master triage summary log."""
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    kept_s1 = [v for v in verdicts if v.category == "KEEP" and v.stage.startswith("Stage 1")]
-    kept_s3 = [v for v in verdicts if v.category == "KEEP" and not v.stage.startswith("Stage 1")]
-    comics = [v for v in verdicts if v.category == "COMIC"]
-    fluffs = [v for v in verdicts if v.category == "FLUFF"]
-    existing_fluff_cnt = sum(1 for v in fluffs if v.existing_shimmie_id is not None)
+class _StreamingTriageLogger:
+    """Streams triage verdicts and existing-DB hits directly to disk for O(1) RAM on multi-million runs."""
 
-    with log_path.open("w", encoding="utf-8") as f:
-        mode_str = "DRY RUN (No files moved or sidecars written)" if dry_run else "LIVE RUN"
-        f.write(f"=== SHIMMIE2 TRIAGE REPORT ({mode_str}) ===\n")
-        f.write(f"Source Directory:      {base_dir}\n")
-        f.write(f"Comic Destination:     {comic_dir}\n")
-        f.write(f"Fluff Destination:     {fluff_dir}\n")
-        f.write(f"Total Files Scanned:   {total_scanned:,}\n")
-        f.write(f"Kept (Stage 1 MD5):    {kept_stage1:,}\n")
-        f.write(f"Kept (Stage 3 Art):    {len(kept_s3):,}\n")
-        f.write(f"Routed to Comic:       {len(comics):,}\n")
-        f.write(
-            f"Routed to Fluff:       {len(fluffs):,} ({existing_fluff_cnt:,} already in Shimmie2)\n\n"
+    def __init__(
+        self,
+        base_dir: Path,
+        fluff_dir: Path,
+        comic_dir: Path,
+        truefluff_dir: Path | None,
+        profile: TriageProfile,
+        total_scanned: int,
+        dry_run: bool,
+    ) -> None:
+        self.base_dir = base_dir
+        self.fluff_dir = fluff_dir
+        self.comic_dir = comic_dir
+        self.truefluff_dir = truefluff_dir
+        self.profile = profile
+        self.total_scanned = total_scanned
+        self.dry_run = dry_run
+
+        self.log_path = (base_dir / "triage_dry_run.log") if dry_run else (fluff_dir / "triage.log")
+        self.summary_path = (
+            (base_dir / "triage_summary_dry_run.log")
+            if dry_run
+            else (fluff_dir / "triage_summary.log")
+        )
+        self.existing_log_path = (
+            (base_dir / "existing_fluff_dry_run.log")
+            if dry_run
+            else (fluff_dir / "existing_fluff.log")
         )
 
-        for label, bucket in (
-            ("COMIC", comics),
-            ("FLUFF", fluffs),
-            ("KEEP (STAGE 1 MD5)", kept_s1),
-            ("KEEP (STAGE 3)", kept_s3),
-        ):
-            f.write(f"=== {label} ({len(bucket):,} files) ===\n")
-            for item in sorted(bucket, key=lambda x: str(x.file_path)):
-                rel = _safe_rel_path(item.file_path, base_dir)
-                top_sig = ", ".join(f"{k}={v:.2f}" for k, v in list(item.siglip_scores.items())[:3])
-                top_eva = ", ".join(f"{k}={v:.2f}" for k, v in list(item.raw_gen_tags.items())[:6])
-                sig_part = f" | SigLIP: [{top_sig}]" if top_sig else ""
-                eva_part = f" | EVA02: [{top_eva}]" if top_eva else ""
-                f.write(f"  - {rel} | {item.stage} | {item.reason}{sig_part}{eva_part}\n")
-            f.write("\n")
+        self.kept_s1 = 0
+        self.kept_s3 = 0
+        self.comics = 0
+        self.truefluff_buckets: Counter[str] = Counter()
+        self.fluff_buckets: Counter[str] = Counter()
+        self.existing_truefluff = 0
+        self.existing_fluff = 0
+        self.existing_comic = 0
 
-    print(f"\n[INFO] Master triage report written to {log_path.resolve()}")
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._log_f: TextIO = self.log_path.open("w", encoding="utf-8")
+        self._existing_f: TextIO | None = None
+        self._written_since_flush = 0
 
+        mode_str = "DRY RUN (No files moved or sidecars written)" if dry_run else "LIVE RUN"
+        self._log_f.write(
+            f"=== SHIMMIE2 TRIAGE STREAMING REPORT (profile={profile.name}, {mode_str}) ===\n"
+        )
+        self._log_f.write(f"Source Directory:       {base_dir}\n")
+        if profile.use_truefluff and truefluff_dir is not None:
+            self._log_f.write(f"TrueFluff Destination:  {truefluff_dir}\n")
+        if not profile.comic_to_fluff_bucket:
+            self._log_f.write(f"Comic Destination:      {comic_dir}\n")
+        self._log_f.write(f"Fluff Destination:      {fluff_dir}\n")
+        self._log_f.write(f"Total Files Scanned:    {total_scanned:,}\n\n")
 
-def _write_existing_fluff_log(
-    log_path: Path,
-    base_dir: Path,
-    verdicts: list[TriageVerdict],
-    md5_by_path: dict[Path, str],
-    dry_run: bool,
-) -> None:
-    """Writes existing_fluff.log containing only FLUFF/COMIC items that already exist in Shimmie2."""
-    existing_fluff = [
-        v for v in verdicts if v.existing_shimmie_id is not None and v.category == "FLUFF"
-    ]
-    existing_comic = [
-        v for v in verdicts if v.existing_shimmie_id is not None and v.category == "COMIC"
-    ]
-    if not existing_fluff and not existing_comic:
-        return
+    def record(self, verdict: TriageVerdict, md5: str = "") -> None:
+        """Updates counters and streams one verdict line to disk."""
+        rel = _safe_rel_path(verdict.file_path, self.base_dir)
+        bucket = ""
+        if verdict.category == "KEEP":
+            if verdict.stage.startswith("Stage 1"):
+                self.kept_s1 += 1
+            else:
+                self.kept_s3 += 1
+        elif verdict.category == "COMIC":
+            self.comics += 1
+            if self.profile.bucket_rejects:
+                bucket = _resolve_bucket(verdict)
+        elif verdict.category == "TRUEFLUFF":
+            bucket = _resolve_bucket(verdict)
+            self.truefluff_buckets[bucket] += 1
+        else:
+            bucket = _resolve_bucket(verdict)
+            self.fluff_buckets[bucket] += 1
 
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    mode_str = "DRY RUN" if dry_run else "LIVE RUN"
-    with log_path.open("w", encoding="utf-8") as f:
-        f.write(f"=== EXISTING SHIMMIE2 POSTS FLAGGED BY TRIAGE ({mode_str}) ===\n")
-        f.write(f"Source Directory:        {base_dir}\n")
-        f.write(f"Existing DB Fluff Hits:  {len(existing_fluff):,}\n")
-        f.write(f"Existing DB Comic Hits:  {len(existing_comic):,}\n\n")
+        top_sig = ", ".join(f"{k}={v:.2f}" for k, v in list(verdict.siglip_scores.items())[:3])
+        top_eva = ", ".join(f"{k}={v:.2f}" for k, v in list(verdict.raw_gen_tags.items())[:6])
+        sig_part = f" | SigLIP: [{top_sig}]" if top_sig else ""
+        eva_part = f" | EVA02: [{top_eva}]" if top_eva else ""
+        bucket_part = f"/{bucket}" if (bucket and self.profile.bucket_rejects) else ""
 
-        for label, bucket in (
-            ("EXISTING FLUFF", existing_fluff),
-            ("EXISTING COMIC", existing_comic),
-        ):
-            if not bucket:
-                continue
-            f.write(f"=== {label} ({len(bucket):,} posts) ===\n")
-            for item in sorted(bucket, key=lambda x: x.existing_shimmie_id or 0):
-                rel = _safe_rel_path(item.file_path, base_dir)
-                md5 = md5_by_path.get(item.file_path, "")
-                top_sig = ", ".join(f"{k}={v:.2f}" for k, v in list(item.siglip_scores.items())[:3])
-                top_eva = ", ".join(f"{k}={v:.2f}" for k, v in list(item.raw_gen_tags.items())[:6])
-                sig_part = f" | SigLIP: [{top_sig}]" if top_sig else ""
-                eva_part = f" | EVA02: [{top_eva}]" if top_eva else ""
-                f.write(
-                    f"  - ID: {item.existing_shimmie_id} | Hash: {md5} | {rel} | "
-                    f"{item.stage} | {item.reason}{sig_part}{eva_part}\n"
+        self._log_f.write(
+            f"[{verdict.category}{bucket_part}] {rel} | {verdict.stage} | "
+            f"{verdict.reason}{sig_part}{eva_part}\n"
+        )
+
+        if verdict.existing_shimmie_id is not None and verdict.category in {
+            "TRUEFLUFF",
+            "FLUFF",
+            "COMIC",
+        }:
+            if verdict.category == "TRUEFLUFF":
+                self.existing_truefluff += 1
+            elif verdict.category == "COMIC":
+                self.existing_comic += 1
+            else:
+                self.existing_fluff += 1
+            if self._existing_f is None:
+                self.existing_log_path.parent.mkdir(parents=True, exist_ok=True)
+                self._existing_f = self.existing_log_path.open("w", encoding="utf-8")
+                mode_str = "DRY RUN" if self.dry_run else "LIVE RUN"
+                self._existing_f.write(
+                    f"=== EXISTING SHIMMIE2 POSTS FLAGGED BY TRIAGE (profile={self.profile.name}, {mode_str}) ===\n"
                 )
-            f.write("\n")
+                self._existing_f.write(f"Source Directory: {self.base_dir}\n\n")
+            self._existing_f.write(
+                f"[{verdict.category}{bucket_part}] ID: {verdict.existing_shimmie_id} | "
+                f"Hash: {md5} | {rel} | {verdict.stage} | {verdict.reason}{sig_part}{eva_part}\n"
+            )
 
-    print(f"[INFO] Existing DB fluff log written to {log_path.resolve()}")
+        self._written_since_flush += 1
+        if self._written_since_flush >= 1000:
+            self._log_f.flush()
+            if self._existing_f is not None:
+                self._existing_f.flush()
+            self._written_since_flush = 0
+
+    def close_and_write_summary(self) -> None:
+        """Flushes streaming logs and writes the summary and bucket breakdown."""
+        truefluff_total = sum(self.truefluff_buckets.values())
+        fluff_total = sum(self.fluff_buckets.values())
+
+        summary_lines = [
+            f"=== TRIAGE SUMMARY (profile={self.profile.name}) ===",
+            f"Source Directory:       {self.base_dir}",
+        ]
+        if self.profile.use_truefluff and self.truefluff_dir is not None:
+            summary_lines.append(f"TrueFluff Destination:  {self.truefluff_dir}")
+        if not self.profile.comic_to_fluff_bucket:
+            summary_lines.append(f"Comic Destination:      {self.comic_dir}")
+        summary_lines.extend(
+            [
+                f"Fluff Destination:      {self.fluff_dir}",
+                f"Total Files Scanned:    {self.total_scanned:,}",
+                f"Kept (Stage 1 MD5):     {self.kept_s1:,}",
+                f"Kept (Stage 3 Art):     {self.kept_s3:,}",
+            ]
+        )
+        if not self.profile.comic_to_fluff_bucket:
+            summary_lines.append(
+                f"Routed to Comic:        {self.comics:,} ({self.existing_comic:,} already in Shimmie2)"
+            )
+        if self.profile.use_truefluff or truefluff_total:
+            summary_lines.append(
+                f"Routed to TrueFluff:    {truefluff_total:,} ({self.existing_truefluff:,} already in Shimmie2)"
+            )
+        summary_lines.extend(
+            [
+                f"Routed to Fluff:        {fluff_total:,} ({self.existing_fluff:,} already in Shimmie2)",
+                "",
+            ]
+        )
+        if self.truefluff_buckets:
+            summary_lines.append(f"=== TRUEFLUFF BUCKETS ({truefluff_total:,} files) ===")
+            for b_name, cnt in self.truefluff_buckets.most_common():
+                summary_lines.append(f"  {b_name:<34s} : {cnt:,}")
+            summary_lines.append("")
+        if self.fluff_buckets:
+            label = "FLUFF BUCKETS" if self.profile.bucket_rejects else "FLUFF REASONS"
+            summary_lines.append(f"=== {label} ({fluff_total:,} files) ===")
+            for b_name, cnt in self.fluff_buckets.most_common():
+                summary_lines.append(f"  {b_name:<34s} : {cnt:,}")
+            summary_lines.append("")
+
+        summary_text = "\n".join(summary_lines)
+        self._log_f.write("\n" + summary_text)
+        self._log_f.close()
+        if self._existing_f is not None:
+            self._existing_f.close()
+
+        self.summary_path.parent.mkdir(parents=True, exist_ok=True)
+        self.summary_path.write_text(summary_text, encoding="utf-8")
+
+        print(f"\n[INFO] Streaming report written to {self.log_path.resolve()}")
+        print(f"[INFO] Summary written to          {self.summary_path.resolve()}")
+        if self.existing_truefluff or self.existing_fluff or self.existing_comic:
+            print(f"[INFO] Existing DB fluff log:      {self.existing_log_path.resolve()}")
 
 
 def run_triage(args) -> None:
@@ -1788,6 +2784,19 @@ def run_triage(args) -> None:
     base_dir = Path(args.path).resolve()
     if not base_dir.is_dir():
         print(f"[ERROR] Target directory not found: {base_dir}")
+        return
+
+    raw_profile_name = (
+        "loose" if getattr(args, "fluffy", False) else getattr(args, "profile", "strict")
+    )
+    try:
+        profile = resolve_triage_profile(
+            str(raw_profile_name or "strict"),
+            getattr(args, "toml_profiles", None),
+            bucket_override=getattr(args, "bucket_rejects", None),
+        )
+    except ValueError as exc:
+        print(f"[ERROR] {exc}")
         return
 
     fluff_dir = (
@@ -1800,9 +2809,16 @@ def run_triage(args) -> None:
         if getattr(args, "comic_dir", None)
         else base_dir.with_name(f"{base_dir.name}-comic")
     )
+    truefluff_dir = (
+        Path(args.truefluff_dir).resolve()
+        if getattr(args, "truefluff_dir", None)
+        else base_dir.with_name(f"{base_dir.name}-truefluff")
+    )
 
     if getattr(args, "mine_reso_fluff", False):
-        _run_mine_reso_fluff(base_dir, fluff_dir, comic_dir, args.threads)
+        _run_mine_reso_fluff(
+            base_dir, fluff_dir, comic_dir, args.threads, truefluff_dir=truefluff_dir
+        )
         return
 
     is_full_reset = bool(getattr(args, "full_reset", False))
@@ -1813,7 +2829,11 @@ def run_triage(args) -> None:
     if is_full_reset or is_full_retriage:
         print("[*] Full reset: restoring moved files and deleting '# Verdict:' sidecars...")
         restored, removed_txt = _reset_triage_state(
-            base_dir, fluff_dir, comic_dir, delete_triage_sidecars=True
+            base_dir,
+            fluff_dir,
+            comic_dir,
+            delete_triage_sidecars=True,
+            truefluff_dir=truefluff_dir,
         )
         print(
             f"  -> Restored {restored:,} moved files and removed {removed_txt:,} triage (# Verdict:) sidecars.\n"
@@ -1823,7 +2843,11 @@ def run_triage(args) -> None:
     elif is_soft_reset or is_fast_retriage:
         print("[*] Soft reset: restoring moved files while retaining '# Verdict:' sidecars...")
         restored, _ = _reset_triage_state(
-            base_dir, fluff_dir, comic_dir, delete_triage_sidecars=False
+            base_dir,
+            fluff_dir,
+            comic_dir,
+            delete_triage_sidecars=False,
+            truefluff_dir=truefluff_dir,
         )
         print(f"  -> Restored {restored:,} moved files (triage sidecars retained).\n")
         if is_soft_reset:
@@ -1832,6 +2856,8 @@ def run_triage(args) -> None:
     thumb_only_paths = _load_thumbnail_only_paths(base_dir)
     protect_thumbs = bool(getattr(args, "protect_thumbs", False))
     protected_thumbs = thumb_only_paths if protect_thumbs else set()
+    allow_s3a_shortcircuit = not bool(getattr(args, "no_stage3a_shortcircuit", False))
+    hard_fluff_category = "TRUEFLUFF" if profile.use_truefluff else "FLUFF"
 
     reso_fluff = _parse_reso_list(getattr(args, "reso_fluff", ""))
     reso_protect = _parse_reso_list(getattr(args, "reso_protect", ""))
@@ -1844,6 +2870,8 @@ def run_triage(args) -> None:
         fluff_dir,
         comic_dir,
         include_triage_sidecars=is_fast_retriage,
+        truefluff_dir=truefluff_dir,
+        threads=args.threads,
     )
     if not candidates:
         print("[✓] No untagged candidate media files found to triage.")
@@ -1852,20 +2880,29 @@ def run_triage(args) -> None:
     def _is_multi(path: Path) -> bool:
         return path.with_suffix("") in multi_stems
 
-    print("=== Content Identification & 3-Way Triage ===")
+    bucket_suffix = "/<bucket>/..." if profile.bucket_rejects else ""
+    print(f"=== Content Identification & Triage (profile: {profile.name}) ===")
     print(f"📁  Source Path:      {base_dir}")
-    print(f"📚  Comic Side-Dir:   {comic_dir}")
-    print(f"🗑️  Fluff Side-Dir:   {fluff_dir}")
+    if profile.use_truefluff:
+        print(f"🔥  TrueFluff Root:   {truefluff_dir}{bucket_suffix}")
+    if not profile.comic_to_fluff_bucket:
+        print(f"📚  Comic Side-Dir:   {comic_dir}{bucket_suffix}")
+    print(f"🗑️  Fluff Side-Dir:   {fluff_dir}{bucket_suffix}")
     if is_fast_retriage:
         print("⚡  Mode:             Fast Retriage (re-evaluating cached sidecar scores)")
+    if not allow_s3a_shortcircuit:
+        print(
+            "🔬  Stage 3A:         Short-circuit disabled (full EVA02 tagging on all Stage 3 files)"
+        )
     if thumb_only_paths:
         if protect_thumbs:
             print(
                 f"🛡️  Thumb-Only Mode:  PROTECT ({len(thumb_only_paths):,} thumbnail_only preview(s))"
             )
         else:
+            dest_lbl = "-truefluff" if profile.use_truefluff else "-fluff"
             print(
-                f"🗑️  Thumb-Only Mode:  FLUFF ({len(thumb_only_paths):,} thumbnail_only preview(s) -> -fluff)"
+                f"🗑️  Thumb-Only Mode:  {hard_fluff_category} ({len(thumb_only_paths):,} thumbnail_only preview(s) -> {dest_lbl})"
             )
     if reso_fluff:
         print(f"📐  Reso Fluff:       {', '.join(f'{w}x{h}' for w, h in sorted(reso_fluff))}")
@@ -1888,11 +2925,36 @@ def run_triage(args) -> None:
     print(f"🧵  Worker Threads:   {args.threads}")
     print(f"🧪  Dry Run:          {args.dry_run}\n")
 
-    all_verdicts: list[TriageVerdict] = []
-    md5_by_path: dict[Path, str] = {}
+    marked_dirs: set[Path] = set()
+    existing_md5_by_path: dict[Path, str] = {}
     existing_shimmie_by_path: dict[Path, int] = {}
-    kept_stage1 = 0
     cached_reused = 0
+
+    logger = _StreamingTriageLogger(
+        base_dir,
+        fluff_dir,
+        comic_dir,
+        truefluff_dir if profile.use_truefluff else None,
+        profile,
+        len(candidates),
+        args.dry_run,
+    )
+
+    def _emit(verdict: TriageVerdict) -> None:
+        _annotate_existing_verdict(verdict, existing_shimmie_by_path.get(verdict.file_path))
+        if not args.dry_run:
+            _route_file_and_sidecar(
+                verdict,
+                base_dir,
+                fluff_dir,
+                comic_dir,
+                truefluff_dir=truefluff_dir if profile.use_truefluff else None,
+                bucket_rejects=profile.bucket_rejects,
+                marked_dirs=marked_dirs,
+                has_sibling=_is_multi(verdict.file_path),
+                profile_name=profile.name,
+            )
+        logger.record(verdict, md5=existing_md5_by_path.get(verdict.file_path, ""))
 
     try:
         # --- Stage 1: Fast Bulk MD5-Only Lookup (Zero Image Decoding) ---
@@ -1925,10 +2987,10 @@ def run_triage(args) -> None:
             untrusted_existing_cnt = 0
             for f_path, md5 in zip(candidates, md5_list, strict=True):
                 md5_low = md5.lower()
-                md5_by_path[f_path] = md5_low
                 existing_id = existing_shimmie_ids.get(md5_low)
                 if existing_id is not None:
                     existing_shimmie_by_path[f_path] = existing_id
+                    existing_md5_by_path[f_path] = md5_low
 
                 in_trusted_pg = md5_low in trusted_shimmie_ids
                 in_trusted_cache = md5_low in cached_tagged_hashes
@@ -1950,19 +3012,26 @@ def run_triage(args) -> None:
                         import_tags=s1_tags,
                         existing_shimmie_id=existing_id,
                     )
-                    all_verdicts.append(v_s1)
                     if not args.dry_run:
                         _route_file_and_sidecar(
-                            v_s1, base_dir, fluff_dir, comic_dir, has_sibling=_is_multi(f_path)
+                            v_s1,
+                            base_dir,
+                            fluff_dir,
+                            comic_dir,
+                            truefluff_dir=truefluff_dir if profile.use_truefluff else None,
+                            bucket_rejects=profile.bucket_rejects,
+                            marked_dirs=marked_dirs,
+                            has_sibling=_is_multi(f_path),
+                            profile_name=profile.name,
                         )
-                    kept_stage1 += 1
+                    logger.record(v_s1, md5=md5_low)
                 else:
                     if existing_id is not None:
                         untrusted_existing_cnt += 1
                     stage2_candidates.append(f_path)
 
             print(
-                f"  -> Stage 1 complete: {kept_stage1:,} trusted MD5s kept in-place, "
+                f"  -> Stage 1 complete: {logger.kept_s1:,} trusted MD5s kept in-place, "
                 f"{len(stage2_candidates):,} advancing to Stage 2 "
                 f"({untrusted_existing_cnt:,} sparse/untrusted existing Shimmie2 posts included)."
             )
@@ -1980,10 +3049,10 @@ def run_triage(args) -> None:
                             if is_fast_retriage
                             else None
                         )
-                        v_thumb = _annotate_existing_verdict(
+                        _emit(
                             TriageVerdict(
                                 f_path,
-                                "FLUFF",
+                                hard_fluff_category,
                                 "Stage 2 (Thumbnail)",
                                 "thumbnail_only_preview",
                                 cached.siglip_scores if cached else {},
@@ -1991,25 +3060,16 @@ def run_triage(args) -> None:
                                 cached.raw_gen_tags if cached else {},
                                 cached.raw_ratings if cached else {},
                                 cached.import_tags if cached else [],
-                            ),
-                            existing_shimmie_by_path.get(f_path),
-                        )
-                        all_verdicts.append(v_thumb)
-                        if not args.dry_run:
-                            _route_file_and_sidecar(
-                                v_thumb,
-                                base_dir,
-                                fluff_dir,
-                                comic_dir,
-                                has_sibling=_is_multi(f_path),
                             )
+                        )
                         thumb_fluffed += 1
                     else:
                         remaining_s2.append(f_path)
                 stage2_candidates = remaining_s2
                 if thumb_fluffed:
+                    dest_lbl = "-truefluff" if profile.use_truefluff else "-fluff"
                     print(
-                        f"\n[Stage 2/3] Routed {thumb_fluffed:,} thumbnail_only preview(s) to fluff "
+                        f"\n[Stage 2/3] Routed {thumb_fluffed:,} thumbnail_only preview(s) to {dest_lbl} "
                         "(pass --protect-thumbs to keep them)."
                     )
 
@@ -2028,62 +3088,52 @@ def run_triage(args) -> None:
                 print(
                     "\n[Stage 2/3] Running single-open resolution, geometry, and camera EXIF checks..."
                 )
-                with ThreadPoolExecutor(max_workers=args.threads) as pool:
-                    s2_iter = pool.map(
-                        lambda f: (
-                            f,
-                            *_evaluate_stage2_file(
-                                f,
-                                args.min_size,
-                                args.max_ratio,
-                                reso_fluff,
-                                thumb_fluff=thumb_fluff,
-                                min_long_side=min_long_side,
-                                reso_protect=reso_protect,
-                            ),
-                        ),
-                        stage2_candidates,
+
+                def _s2_worker(f: Path):
+                    s2_verdict, ar = _evaluate_stage2_file(
+                        f,
+                        args.min_size,
+                        args.max_ratio,
+                        reso_fluff,
+                        thumb_fluff=thumb_fluff,
+                        min_long_side=min_long_side,
+                        reso_protect=reso_protect,
                     )
-                    for f_path, verdict, aspect_ratio in tqdm.tqdm(
+                    cached_sidecar = (
+                        _parse_triage_sidecar(f, has_sibling=_is_multi(f))
+                        if is_fast_retriage
+                        else None
+                    )
+                    return f, s2_verdict, ar, cached_sidecar
+
+                with ThreadPoolExecutor(max_workers=args.threads) as pool:
+                    s2_iter = pool.map(_s2_worker, stage2_candidates, chunksize=64)
+                    for f_path, verdict, aspect_ratio, cached in tqdm.tqdm(
                         s2_iter, total=len(stage2_candidates), desc="Pre-filtering", leave=False
                     ):
                         is_protected = os.path.abspath(f_path) in protected_thumbs
-                        cached = (
-                            _parse_triage_sidecar(f_path, has_sibling=_is_multi(f_path))
-                            if is_fast_retriage
-                            else None
-                        )
-                        existing_id = existing_shimmie_by_path.get(f_path)
 
                         if verdict is not None and (
                             verdict.reason == "corrupt_or_unreadable"
                             or verdict.stage in {"Stage 2 (Resolution)", "Stage 2 (EXIF)"}
                             or not is_protected
                         ):
+                            verdict.category = hard_fluff_category
                             if cached is not None:
                                 verdict.siglip_scores = cached.siglip_scores
                                 verdict.raw_char_tags = cached.raw_char_tags
                                 verdict.raw_gen_tags = cached.raw_gen_tags
                                 verdict.raw_ratings = cached.raw_ratings
                                 verdict.import_tags = cached.import_tags
-                            _annotate_existing_verdict(verdict, existing_id)
-                            all_verdicts.append(verdict)
-                            if not args.dry_run:
-                                _route_file_and_sidecar(
-                                    verdict,
-                                    base_dir,
-                                    fluff_dir,
-                                    comic_dir,
-                                    has_sibling=_is_multi(f_path),
-                                )
+                            _emit(verdict)
                             continue
 
                         if hit := downscale_map.get(f_path):
                             (sw, sh), master_p, (lw, lh), dist = hit
-                            v_dup = _annotate_existing_verdict(
+                            _emit(
                                 TriageVerdict(
                                     f_path,
-                                    "FLUFF",
+                                    hard_fluff_category,
                                     "Stage 2 (Downscale)",
                                     f"downscaled_duplicate ({sw}x{sh} < {lw}x{lh}, dhash={dist}, master={master_p.name})",
                                     cached.siglip_scores if cached else {},
@@ -2091,43 +3141,23 @@ def run_triage(args) -> None:
                                     cached.raw_gen_tags if cached else {},
                                     cached.raw_ratings if cached else {},
                                     cached.import_tags if cached else [],
-                                ),
-                                existing_id,
-                            )
-                            all_verdicts.append(v_dup)
-                            if not args.dry_run:
-                                _route_file_and_sidecar(
-                                    v_dup,
-                                    base_dir,
-                                    fluff_dir,
-                                    comic_dir,
-                                    has_sibling=_is_multi(f_path),
                                 )
+                            )
                             continue
 
                         # Fast retriage: re-evaluate cached SigLIP + EVA02 sidecar scores on CPU
                         if cached is not None and cached.siglip_scores:
-                            fluff_v, sorted_sig = _check_stage3a_siglip_fluff(
-                                f_path, [cached.siglip_scores]
-                            )
-                            if fluff_v is not None and not is_protected:
-                                _annotate_existing_verdict(fluff_v, existing_id)
-                                all_verdicts.append(fluff_v)
-                                if not args.dry_run:
-                                    _route_file_and_sidecar(
-                                        fluff_v,
-                                        base_dir,
-                                        fluff_dir,
-                                        comic_dir,
-                                        has_sibling=_is_multi(f_path),
-                                    )
-                                cached_reused += 1
-                                continue
-
                             has_eva = bool(
                                 cached.raw_gen_tags or cached.raw_char_tags or cached.raw_ratings
                             )
                             if has_eva:
+                                sorted_sig = dict(
+                                    sorted(
+                                        cached.siglip_scores.items(),
+                                        key=lambda kv: kv[1],
+                                        reverse=True,
+                                    )
+                                )
                                 cached_v = _classify_stage3b_verdict(
                                     f_path,
                                     sorted_sig,
@@ -2137,6 +3167,7 @@ def run_triage(args) -> None:
                                     cached.import_tags,
                                     args.gen_threshold,
                                     aspect_ratio=aspect_ratio,
+                                    profile=profile,
                                 )
                                 if cached_v.category == "FLUFF" and is_protected:
                                     cached_v = TriageVerdict(
@@ -2150,16 +3181,18 @@ def run_triage(args) -> None:
                                         cached_v.raw_ratings,
                                         cached_v.import_tags,
                                     )
-                                _annotate_existing_verdict(cached_v, existing_id)
-                                all_verdicts.append(cached_v)
-                                if not args.dry_run:
-                                    _route_file_and_sidecar(
-                                        cached_v,
-                                        base_dir,
-                                        fluff_dir,
-                                        comic_dir,
-                                        has_sibling=_is_multi(f_path),
-                                    )
+                                _emit(cached_v)
+                                cached_reused += 1
+                                continue
+
+                            fluff_v, _ = _check_stage3a_siglip_fluff(
+                                f_path,
+                                [cached.siglip_scores],
+                                profile=profile,
+                                allow_shortcircuit=allow_s3a_shortcircuit,
+                            )
+                            if fluff_v is not None and not is_protected:
+                                _emit(fluff_v)
                                 cached_reused += 1
                                 continue
 
@@ -2168,8 +3201,9 @@ def run_triage(args) -> None:
             s2_rejected = thumb_fluffed + (
                 len(stage2_candidates) - len(stage3_candidates) - cached_reused
             )
+            dest_lbl = "-truefluff" if profile.use_truefluff else "fluff"
             print(
-                f"  -> Stage 2 complete: {s2_rejected:,} routed to fluff, "
+                f"  -> Stage 2 complete: {s2_rejected:,} routed to {dest_lbl}, "
                 f"{cached_reused:,} re-evaluated from cached sidecars, "
                 f"{len(stage3_candidates):,} advancing to GPU Stage 3."
             )
@@ -2210,21 +3244,14 @@ def run_triage(args) -> None:
 
                     for f_path, pil_frames, sig_arrays in decoded_items:
                         if not sig_arrays:
-                            v_err = _annotate_existing_verdict(
+                            _emit(
                                 TriageVerdict(
-                                    f_path, "FLUFF", "Stage 3 (Decode)", "unreadable_media"
-                                ),
-                                existing_shimmie_by_path.get(f_path),
-                            )
-                            all_verdicts.append(v_err)
-                            if not args.dry_run:
-                                _route_file_and_sidecar(
-                                    v_err,
-                                    base_dir,
-                                    fluff_dir,
-                                    comic_dir,
-                                    has_sibling=_is_multi(f_path),
+                                    f_path,
+                                    hard_fluff_category,
+                                    "Stage 3 (Decode)",
+                                    "unreadable_media",
                                 )
+                            )
                             continue
                         i_start = len(siglip_flat_arrays)
                         siglip_flat_arrays.extend(sig_arrays)
@@ -2239,23 +3266,17 @@ def run_triage(args) -> None:
 
                     for f_path, pil_frames, i_start, i_end in valid_decoded:
                         f_siglip = siglip_out_list[i_start:i_end]
-                        fluff_verdict, sorted_siglip = _check_stage3a_siglip_fluff(f_path, f_siglip)
+                        fluff_verdict, sorted_siglip = _check_stage3a_siglip_fluff(
+                            f_path,
+                            f_siglip,
+                            profile=profile,
+                            allow_shortcircuit=allow_s3a_shortcircuit,
+                        )
                         if (
                             fluff_verdict is not None
                             and os.path.abspath(f_path) not in protected_thumbs
                         ):
-                            _annotate_existing_verdict(
-                                fluff_verdict, existing_shimmie_by_path.get(f_path)
-                            )
-                            all_verdicts.append(fluff_verdict)
-                            if not args.dry_run:
-                                _route_file_and_sidecar(
-                                    fluff_verdict,
-                                    base_dir,
-                                    fluff_dir,
-                                    comic_dir,
-                                    has_sibling=_is_multi(f_path),
-                                )
+                            _emit(fluff_verdict)
                         else:
                             eva_survivors.append((f_path, pil_frames, sorted_siglip))
 
@@ -2303,6 +3324,7 @@ def run_triage(args) -> None:
                             import_tags,
                             args.gen_threshold,
                             aspect_ratio=aspect_ratio,
+                            profile=profile,
                         )
                         if (
                             verdict.category == "FLUFF"
@@ -2319,58 +3341,32 @@ def run_triage(args) -> None:
                                 verdict.raw_ratings,
                                 verdict.import_tags,
                             )
-                        _annotate_existing_verdict(verdict, existing_shimmie_by_path.get(f_path))
-                        all_verdicts.append(verdict)
-                        if not args.dry_run:
-                            _route_file_and_sidecar(
-                                verdict,
-                                base_dir,
-                                fluff_dir,
-                                comic_dir,
-                                has_sibling=_is_multi(f_path),
-                            )
-
+                        _emit(verdict)
     finally:
-        if all_verdicts or args.dry_run:
-            log_dest = (
-                (base_dir / "triage_dry_run.log") if args.dry_run else (fluff_dir / "triage.log")
-            )
-            _write_triage_log(
-                log_dest,
-                base_dir,
-                fluff_dir,
-                comic_dir,
-                len(candidates),
-                kept_stage1,
-                all_verdicts,
-                args.dry_run,
-            )
-            existing_log_dest = (
-                (base_dir / "existing_fluff_dry_run.log")
-                if args.dry_run
-                else (fluff_dir / "existing_fluff.log")
-            )
-            _write_existing_fluff_log(
-                existing_log_dest,
-                base_dir,
-                all_verdicts,
-                md5_by_path,
-                args.dry_run,
-            )
+        logger.close_and_write_summary()
 
-    kept_s3_cnt = sum(
-        1 for v in all_verdicts if v.category == "KEEP" and not v.stage.startswith("Stage 1")
-    )
-    comic_cnt = sum(1 for v in all_verdicts if v.category == "COMIC")
-    fluff_cnt = sum(1 for v in all_verdicts if v.category == "FLUFF")
-    existing_fluff_cnt = sum(
-        1 for v in all_verdicts if v.existing_shimmie_id is not None and v.category == "FLUFF"
-    )
+    tf_cnt = sum(logger.truefluff_buckets.values())
+    fl_cnt = sum(logger.fluff_buckets.values())
     action_word = "Classified" if args.dry_run else "Routed"
+    existing_total = logger.existing_truefluff + logger.existing_fluff
+    existing_note = f" ({existing_total:,} already in Shimmie2)" if existing_total else ""
 
-    existing_note = f" ({existing_fluff_cnt:,} already in Shimmie2)" if existing_fluff_cnt else ""
-    print(
-        f"\n[✓] Triage complete ({action_word}): "
-        f"Kept {kept_stage1 + kept_s3_cnt:,} ({kept_stage1:,} MD5 + {kept_s3_cnt:,} AI) | "
-        f"Comics: {comic_cnt:,} | Fluff: {fluff_cnt:,}{existing_note}"
-    )
+    if profile.use_truefluff:
+        print(
+            f"\n[✓] Triage complete (profile={profile.name}, {action_word}): "
+            f"Kept {logger.kept_s1 + logger.kept_s3:,} ({logger.kept_s1:,} MD5 + {logger.kept_s3:,} AI) | "
+            f"TrueFluff: {tf_cnt:,} ({len(logger.truefluff_buckets)} buckets) | "
+            f"Fluff: {fl_cnt:,} ({len(logger.fluff_buckets)} buckets){existing_note}"
+        )
+        if logger.truefluff_buckets:
+            top_tf = ", ".join(f"{k}={v:,}" for k, v in logger.truefluff_buckets.most_common(8))
+            print(f"    Top TrueFluff: {top_tf}")
+        if logger.fluff_buckets:
+            top_fl = ", ".join(f"{k}={v:,}" for k, v in logger.fluff_buckets.most_common(12))
+            print(f"    Top Fluff:     {top_fl}")
+    else:
+        print(
+            f"\n[✓] Triage complete (profile={profile.name}, {action_word}): "
+            f"Kept {logger.kept_s1 + logger.kept_s3:,} ({logger.kept_s1:,} MD5 + {logger.kept_s3:,} AI) | "
+            f"Comics: {logger.comics:,} | Fluff: {fl_cnt:,}{existing_note}"
+        )
