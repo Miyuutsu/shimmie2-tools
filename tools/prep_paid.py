@@ -66,6 +66,7 @@ TWITTER_EPOCH_MS = 1288834974657
 _SEVEN_ZIP_BIN = shutil.which("7z") or shutil.which("7zz")
 
 ARTIST_ID_SUFFIX_RE = re.compile(r"^(?P<name>.+?)(?:[\s_]+)\((?P<cid>\d+)\)$")
+ARTIST_ID_PREFIX_RE = re.compile(r"^(?P<cid>\d+)(?:[\s_]+)\((?P<name>.+)\)$")
 POST_DIR_ID_RE = re.compile(r"^(\d{4,20})(?:[_\s-]|$)")
 FILENAME_POST_PAGE_RE = re.compile(r"^(\d{4,20})(?:[_-](?:p)?(\d{1,4}))?(?:[_\s.-]|$)")
 PIXIV_FILENAME_ID_RE = re.compile(r"(?:^|[_-])(\d{5,12})_p(\d{1,4})(?:[_.-]|$)", re.IGNORECASE)
@@ -301,20 +302,31 @@ def _parse_timestamp(raw_val: Any) -> float | None:
     return dt.timestamp()
 
 
-def _clean_artist_slug(raw_name: str, artist_map: dict[str, str]) -> str:
-    """Normalizes an artist folder/username and maps known aliases via artists.db."""
-    cleaned = raw_name.strip()
-    if match := ARTIST_ID_SUFFIX_RE.match(cleaned):
-        cleaned = match.group("name").strip()
-    slug = re.sub(r"\s+", "_", cleaned.lower()).strip("_")
-    return artist_map.get(slug, slug)
+def _is_artist_id_folder(dir_name: str) -> bool:
+    """Returns True if dir_name matches 'name (id)' or 'id (name)' / 'id_(name)'."""
+    s = dir_name.strip()
+    return bool(ARTIST_ID_SUFFIX_RE.match(s) or ARTIST_ID_PREFIX_RE.match(s))
 
 
 def _extract_artist_and_cid(dir_name: str) -> tuple[str, str]:
-    """Splits 'baabuu (15706595)' or 'FourierKaERu_(25107225)' into (name, creator_id)."""
-    if match := ARTIST_ID_SUFFIX_RE.match(dir_name.strip()):
+    """Splits 'baabuu (15706595)', 'FourierKaERu_(25107225)', or '11747838_(yumekii)' into (name, creator_id)."""
+    s = dir_name.strip()
+    if match := ARTIST_ID_SUFFIX_RE.match(s):
         return match.group("name").strip(), match.group("cid").strip()
-    return dir_name.strip(), ""
+    if match := ARTIST_ID_PREFIX_RE.match(s):
+        return match.group("name").strip(), match.group("cid").strip()
+    return s, ""
+
+
+def _clean_artist_slug(raw_name: str, artist_map: dict[str, str]) -> str:
+    """Normalizes an artist folder/username and maps known aliases via artists.db."""
+    cleaned = raw_name.strip()
+    raw_slug = re.sub(r"\s+", "_", cleaned.lower()).strip("_")
+    if raw_slug in artist_map:
+        return artist_map[raw_slug]
+    cleaned, _ = _extract_artist_and_cid(cleaned)
+    slug = re.sub(r"\s+", "_", cleaned.lower()).strip("_")
+    return artist_map.get(slug, slug)
 
 
 def _detect_platform_from_path(path: Path) -> str:
@@ -531,8 +543,14 @@ def _discover_artist_units(root: Path, artist_override: str | None) -> list[Path
     if not is_platform_root and (
         has_direct_content
         or has_thumbs_child
-        or ARTIST_ID_SUFFIX_RE.match(root.name)
-        or (child_dirs and all(POST_DIR_ID_RE.match(d.name) for d in child_dirs[:20]))
+        or _is_artist_id_folder(root.name)
+        or (
+            child_dirs
+            and all(
+                POST_DIR_ID_RE.match(d.name) and not _is_artist_id_folder(d.name)
+                for d in child_dirs[:20]
+            )
+        )
     ):
         return [root]
 
