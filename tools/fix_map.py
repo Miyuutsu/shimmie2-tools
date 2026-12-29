@@ -150,7 +150,7 @@ def _revert_single_tag(
         SELECT
             th.image_id,
             array_agg(th.tags ORDER BY th.id ASC),
-            array_agg(COALESCE(th.user_ip, '') ORDER BY th.id ASC)
+            array_agg(split_part(COALESCE(th.user_ip::text, ''), '/', 1) ORDER BY th.id ASC)
         FROM tag_histories th
         JOIN tmp_rev_cand trc ON th.image_id = trc.img_id
         GROUP BY th.image_id

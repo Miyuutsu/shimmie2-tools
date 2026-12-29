@@ -1629,11 +1629,22 @@ def run_mine_artists(args) -> None:
     }
     best_by_alias: dict[str, tuple[str, str, str, int, float]] = {}
 
-    for alias, raw_canon, src, samples, conf in all_candidates:
-        # Resolve stale wiki/dump targets through live Danbooru tag aliases if synced
-        canon = (
+    def _strip_artist_suffix(slug: str) -> str:
+        """Matches source_resolver.py by stripping Danbooru's redundant _(artist) suffix."""
+        clean = slug.strip().lower()
+        if clean.endswith("_(artist)"):
+            stripped = clean[:-9].strip("_")
+            if stripped:
+                return stripped
+        return clean
+
+    for raw_alias, raw_canon, src, samples, conf in all_candidates:
+        # Resolve stale wiki/dump targets through live Danbooru tag aliases before stripping _(artist)
+        resolved_canon = (
             _resolve_chain(raw_canon, danbooru_tag_aliases) if danbooru_tag_aliases else raw_canon
         )
+        alias = _strip_artist_suffix(raw_alias)
+        canon = _strip_artist_suffix(resolved_canon)
         if (
             alias == canon
             or alias in known_general
@@ -1652,8 +1663,10 @@ def run_mine_artists(args) -> None:
     merged_map = dict(existing_map)
     if danbooru_tag_aliases:
         for ant, con in danbooru_tag_aliases.items():
-            if ant not in merged_map or overwrite:
-                merged_map[ant] = con
+            clean_ant = _strip_artist_suffix(ant)
+            clean_con = _strip_artist_suffix(con)
+            if clean_ant != clean_con and (clean_ant not in merged_map or overwrite):
+                merged_map[clean_ant] = clean_con
 
     accepted: list[tuple[str, str, str, int, float]] = []
     skipped_existing = 0
@@ -1675,7 +1688,7 @@ def run_mine_artists(args) -> None:
 
     flattened: list[tuple[str, str, str, int, float]] = []
     for alias, _, src, samples, conf in accepted:
-        resolved = _resolve_chain(alias, merged_map)
+        resolved = _strip_artist_suffix(_resolve_chain(alias, merged_map))
         if resolved != alias:
             flattened.append((alias, resolved, src, samples, conf))
 
