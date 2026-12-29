@@ -373,6 +373,12 @@ PIXIV_LEGACY_ILLUST_RE = re.compile(
     r"pixiv\.net/(?:en/)?member_illust\.php\?(?:[^#]*&)?illust_id=(\d+)"
 )
 PIXIV_LEGACY_USER_RE = re.compile(r"pixiv\.net/(?:en/)?member\.php\?id=(\d+)")
+PIXIV_ZERO_PADDED_ARTWORK_RE = re.compile(
+    r"pixiv\.net/(?:en/)?artworks/0+([1-9]\d*)(?:[/?#]|$)", re.IGNORECASE
+)
+PIXIV_ZERO_ONLY_ARTWORK_RE = re.compile(
+    r"pixiv\.net/(?:en/)?artworks/0+(?:[/?#]|$)", re.IGNORECASE
+)
 DOMAIN_TLD_RE = re.compile(
     r"\.(?:ninja|com|net|org|moe|us|jp|cc|io|cr|re|xxx|tv|me|co|info|ru|de|pl|to)$"
 )
@@ -463,14 +469,27 @@ def convert_filename_to_source(filename: str, *, allow_heuristic: bool = True) -
 
     for pattern, url_fmt, date_check_idx in FILENAME_SOURCE_PATTERNS:
         if match := pattern.search(filename):
-            groups = match.groups()
-            if date_check_idx is not None and looks_like_yyyymmdd(groups[date_check_idx]):
+            raw_groups = match.groups()
+            if date_check_idx is not None and looks_like_yyyymmdd(raw_groups[date_check_idx]):
                 continue
-            return url_fmt.format(*groups)
+            norm_groups: list[str] = []
+            invalid_zero = False
+            for g in raw_groups:
+                if g.isdigit():
+                    stripped = g.lstrip("0")
+                    if not stripped:
+                        invalid_zero = True
+                        break
+                    norm_groups.append(stripped)
+                else:
+                    norm_groups.append(g)
+            if invalid_zero:
+                continue
+            return url_fmt.format(*norm_groups)
 
     if match := BARE_PIXIV_FILENAME_RE.search(filename):
-        cand_id = match.group(1)
-        if looks_like_yyyymmdd(cand_id):
+        cand_id = match.group(1).lstrip("0")
+        if not cand_id or looks_like_yyyymmdd(cand_id):
             return None
 
         norm_path = filename.replace("\\", "/")
@@ -503,9 +522,13 @@ def convert_cdn_url(image_url: str) -> str:
     if match := ARCHIVE_MIRROR_RE.search(image_url):
         return f"https://pawchive.pw{match.group(1)}"
     if match := PIXIV_LEGACY_ILLUST_RE.search(image_url):
-        return f"https://www.pixiv.net/en/artworks/{match.group(1)}"
+        if clean_id := match.group(1).lstrip("0"):
+            return f"https://www.pixiv.net/en/artworks/{clean_id}"
     if match := PIXIV_LEGACY_USER_RE.search(image_url):
-        return f"https://www.pixiv.net/en/users/{match.group(1)}"
+        if clean_id := match.group(1).lstrip("0"):
+            return f"https://www.pixiv.net/en/users/{clean_id}"
+    if match := PIXIV_ZERO_PADDED_ARTWORK_RE.search(image_url):
+        return f"https://www.pixiv.net/en/artworks/{match.group(1)}"
     return image_url
 
 
@@ -990,7 +1013,7 @@ def resolve_prefixed_tag(tag: str) -> str | None:
 
     if prefix_lower == "source":
         raw_src = val.strip()
-        if not raw_src:
+        if not raw_src or PIXIV_ZERO_ONLY_ARTWORK_RE.search(raw_src):
             return "_DROP_"
         norm_url = convert_cdn_url(raw_src)
         target_src = f"source:{norm_url}"
