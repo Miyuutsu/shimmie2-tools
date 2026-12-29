@@ -89,12 +89,49 @@ CREATOR_URL_PATTERNS = (
         re.compile(r"(misskey\.io|baraag\.net|pawoo\.net)/@([^/?#]+)", re.IGNORECASE),
     ),
     (
+        "tumblr_user",
+        re.compile(r"https?://([a-z0-9_-]+)\.tumblr\.com(?:/|$)", re.IGNORECASE),
+    ),
+    (
+        "bsky_user",
+        re.compile(r"bsky\.app/profile/([a-z0-9_.-]+)(?:/|$)", re.IGNORECASE),
+    ),
+    (
         "twitter_user",
         re.compile(r"(?:x\.com|twitter\.com)/([a-z0-9_]{2,30})(?:/status/\d+|/?$)", re.IGNORECASE),
     ),
 )
 
-IGNORED_SUBDOMAINS = {"www", "downloads", "api", "help", "official", "sta", "fav", "comments"}
+HANDLE_CREATOR_PREFIXES = frozenset(
+    {
+        "twitter",
+        "fanbox_slug",
+        "skeb_user",
+        "fa_user",
+        "da_user",
+        "fediverse_user",
+        "tumblr_user",
+        "bsky_user",
+    }
+)
+SUSPECT_HANDLE_RE = re.compile(
+    r"(?:^|_)(?:bot|staff|official|news|info|shop|store|event|fes|prj|project|magazine|kirara)(?:$|_|\d+)",
+    re.IGNORECASE,
+)
+ALNUM_CLEAN_RE = re.compile(r"[^a-z0-9]+")
+IGNORED_SUBDOMAINS = {
+    "www",
+    "downloads",
+    "api",
+    "help",
+    "official",
+    "sta",
+    "fav",
+    "comments",
+    "assets",
+    "media",
+    "staff",
+}
 IGNORED_TWITTER_HANDLES = {
     "i",
     "web",
@@ -120,11 +157,15 @@ def _extract_creator_key(url: str) -> str | None:
         if not match:
             continue
         groups = [g.strip().lower() for g in match.groups() if g]
-        if kind in {"fanbox_sub", "da_user"}:
+        if kind in {"fanbox_sub", "da_user", "tumblr_user"}:
             if groups[0] in IGNORED_SUBDOMAINS:
                 continue
-            prefix = "fanbox_slug" if kind == "fanbox_sub" else "da_user"
+            prefix = "fanbox_slug" if kind == "fanbox_sub" else kind
             return f"{prefix}:{groups[0]}"
+        if kind == "bsky_user":
+            if groups[0].startswith("did:"):
+                continue
+            return f"bsky_user:{groups[0]}"
         if kind == "twitter_user":
             if groups[0] in IGNORED_TWITTER_HANDLES:
                 continue
@@ -133,6 +174,71 @@ def _extract_creator_key(url: str) -> str | None:
             return f"archive_{groups[0]}:{groups[1]}"
         return f"{kind}:{':'.join(groups)}"
     return None
+
+
+def _extract_handle_from_creator_key(ckey: str) -> str | None:
+    """Extracts a normalized non-numeric username slug from a handle-based creator key."""
+    if not ckey or ":" not in ckey:
+        return None
+    kind, rest = ckey.split(":", 1)
+    if kind not in HANDLE_CREATOR_PREFIXES:
+        return None
+    handle = (
+        rest.rsplit(":", 1)[-1].strip().lower()
+        if kind == "fediverse_user"
+        else rest.strip().lower()
+    )
+    if kind == "bsky_user" and handle.endswith(".bsky.social"):
+        handle = handle[: -len(".bsky.social")]
+    if not handle or len(handle) < 2 or handle.isdigit():
+        return None
+    return handle
+
+
+def _names_look_related(slug_a: str, slug_b: str) -> bool:
+    """Conservative lexical check for handle/canonical pairs (strips _(qualifier) & punctuation)."""
+
+    def _parts(slug: str) -> set[str]:
+        low = slug.strip().lower()
+        out = {ALNUM_CLEAN_RE.sub("", low)}
+        if "_(" in low and low.endswith(")"):
+            base, qual = low[:-1].rsplit("_(", 1)
+            out.add(ALNUM_CLEAN_RE.sub("", base))
+            out.add(ALNUM_CLEAN_RE.sub("", qual))
+        return {p for p in out if len(p) >= 3}
+
+    parts_a = _parts(slug_a)
+    parts_b = _parts(slug_b)
+    if parts_a & parts_b:
+        return True
+    for pa in parts_a:
+        for pb in parts_b:
+            shorter, longer = (pa, pb) if len(pa) <= len(pb) else (pb, pa)
+            if len(shorter) >= 5 and shorter in longer:
+                return True
+    return False
+
+
+def _load_junk_artists(file_path: str | None) -> set[str] | None:
+    """Loads ignored bot/repost/staff artist slugs from a newline-delimited file."""
+    if not file_path:
+        return set()
+    path = Path(file_path).expanduser()
+    if not path.is_file():
+        print(f"[ERROR] Junk artists file not found: {path}")
+        return None
+    junk: set[str] = set()
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.split("#", 1)[0].strip().lower()
+        if not line:
+            continue
+        if line.startswith("artist:"):
+            line = line[7:].strip()
+        slug = WHITESPACE_RE.sub("_", line).strip("_")
+        if slug:
+            junk.add(slug)
+    print(f"[INFO] Loaded {len(junk):,} ignored junk artist(s) from {path}.")
+    return junk
 
 
 def http_get_json(
@@ -220,18 +326,37 @@ def _fetch_artist_stats(cur) -> tuple[dict[str, int], dict[str, int], set[int]]:
 def _scan_source_urls(
     pg_conn,
     trusted_booru_ids: set[int],
-) -> tuple[dict[str, Counter[str]], dict[str, Counter[str]], dict[str, tuple[str, str]]]:
-    """Scans images.source once, returning (creator_artists, creator_trusted, artist_sample_urls)."""
+    junk_artists: set[str] | None = None,
+) -> tuple[
+    dict[str, Counter[str]],
+    dict[str, Counter[str]],
+    dict[str, tuple[str, str]],
+    dict[str, Counter[str]],
+    Counter[str],
+    dict[str, set[str]],
+]:
+    """Scans images.source once for Pass 1A (single-artist pivots) and Pass 1B (multi-artist source handles)."""
     print("\n[*] Pass 1: Scanning creator source URLs in PostgreSQL...")
+    junk_set = junk_artists or set()
     creator_artists: dict[str, Counter[str]] = defaultdict(Counter)
     creator_trusted: dict[str, Counter[str]] = defaultdict(Counter)
     artist_url_counts: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
+    handle_targets: dict[str, Counter[str]] = defaultdict(Counter)
+    handle_total: Counter[str] = Counter()
+    non_source_partners: dict[str, set[str]] = defaultdict(set)
 
     with pg_conn.cursor() as cur:
         cur.execute("SELECT id, tag FROM tags WHERE tag LIKE 'artist:%%' AND tag != 'artist:tagme'")
         artist_id_map = {int(tid): t.split(":", 1)[1].strip().lower() for tid, t in cur.fetchall()}
         if not artist_id_map:
-            return creator_artists, creator_trusted, {}
+            return (
+                creator_artists,
+                creator_trusted,
+                {},
+                handle_targets,
+                handle_total,
+                non_source_partners,
+            )
 
         artist_ids = list(artist_id_map)
         last_id = 0
@@ -278,7 +403,29 @@ def _scan_source_urls(
                     if slug := artist_id_map.get(int(tid)):
                         img_artists[int(iid)].append(slug)
 
-                single_artist_ids = [iid for iid, arts in img_artists.items() if len(arts) == 1]
+                single_artist_ids: list[int] = []
+                for iid, arts in img_artists.items():
+                    if len(arts) == 1:
+                        if arts[0] not in junk_set:
+                            single_artist_ids.append(iid)
+                        continue
+
+                    # Pass 1B: Multi-artist post where source URL names a handle-based creator
+                    ckey, _ = matched_keys[iid]
+                    src_handle = _extract_handle_from_creator_key(ckey)
+                    if not src_handle:
+                        continue
+                    art_set = set(arts)
+                    if src_handle in art_set and src_handle not in junk_set:
+                        valid_others = [a for a in art_set if a != src_handle and a not in junk_set]
+                        if valid_others:
+                            handle_total[src_handle] += 1
+                            for other in valid_others:
+                                handle_targets[src_handle][other] += 1
+                    for a in art_set:
+                        if a != src_handle and a not in junk_set:
+                            non_source_partners[a].add(src_handle)
+
                 if not single_artist_ids:
                     continue
 
@@ -308,7 +455,14 @@ def _scan_source_urls(
         (ckey, sample_url), _ = u_counts.most_common(1)[0]
         artist_sample_urls[slug] = (ckey, sample_url)
 
-    return creator_artists, creator_trusted, artist_sample_urls
+    return (
+        creator_artists,
+        creator_trusted,
+        artist_sample_urls,
+        handle_targets,
+        handle_total,
+        non_source_partners,
+    )
 
 
 def _mine_from_source_url_pivots(
@@ -363,12 +517,74 @@ def _mine_from_source_url_pivots(
     return discovered
 
 
+def _mine_from_source_handle_cooccurrence(
+    handle_targets: dict[str, Counter[str]],
+    handle_total: Counter[str],
+    non_source_partners: dict[str, set[str]],
+    trusted_counts: dict[str, int],
+    known_artists_db: set[str],
+    known_general: set[str],
+    junk_artists: set[str],
+    min_posts: int,
+) -> list[tuple[str, str, str, int, float]]:
+    """Pass 1B: Mines strict unmapped source-URL handle -> canonical aliases from multi-artist posts."""
+    discovered: list[tuple[str, str, str, int, float]] = []
+    skipped_hub = 0
+    min_unrelated = max(min_posts, 5)
+
+    for handle, targets in handle_targets.items():
+        # Never alias handles already in artists.db, general tags, or junk list (prevents retweeter flips)
+        if handle in known_artists_db or handle in known_general or handle in junk_artists:
+            continue
+
+        top_target, top_shared = targets.most_common(1)[0]
+        if top_target == handle or top_target in known_general or top_target in junk_artists:
+            continue
+
+        # Target must be a verified canonical artist (in artists.db or backed by trusted boorus)
+        if top_target not in known_artists_db and trusted_counts.get(top_target, 0) < min_posts:
+            continue
+
+        total_h = handle_total[handle]
+        if total_h <= 0:
+            continue
+        share = top_shared / total_h
+        name_match = _names_look_related(handle, top_target)
+
+        if not name_match and SUSPECT_HANDLE_RE.search(handle):
+            skipped_hub += 1
+            continue
+        if not name_match and trusted_counts.get(handle, 0) >= 10:
+            skipped_hub += 1
+            continue
+        # Reject repost/event/retweeter accounts that appear on multiple other creators' source URLs
+        if not name_match and len(non_source_partners.get(handle, ())) >= 2:
+            skipped_hub += 1
+            continue
+        if len(targets) >= 5 and share < 0.95:
+            skipped_hub += 1
+            continue
+
+        required_posts = min_posts if name_match else min_unrelated
+        if share >= 0.85 and top_shared >= required_posts:
+            discovered.append(
+                (handle, top_target, "source_handle_alias", top_shared, round(share, 4))
+            )
+
+    print(
+        f"  -> Found {len(discovered):,} high-confidence source-handle alias(es) "
+        f"(Pass 1B; skipped {skipped_hub:,} hub/suspect handle(s))."
+    )
+    return discovered
+
+
 def _mine_from_merged_cooccurrence(
     pg_conn,
     global_counts: dict[str, int],
     trusted_counts: dict[str, int],
     trusted_booru_ids: set[int],
     min_overlap: int,
+    junk_artists: set[str] | None = None,
 ) -> list[tuple[str, str, str, int, float]]:
     """Pass 2: Mines alias -> canonical pairs from multi-artist merged posts using tag_histories."""
     print("\n[*] Pass 2: Mining artist aliases from merged multi-artist posts...")
@@ -418,9 +634,10 @@ def _mine_from_merged_cooccurrence(
     post_merge_votes: Counter[tuple[str, str]] = Counter()
     alias_partner_counts: dict[str, Counter[str]] = defaultdict(Counter)
 
+    junk_set = junk_artists or set()
     for _, artist_tids, earliest_tags in rows:
         slugs = [artist_id_map[int(tid)] for tid in artist_tids if int(tid) in artist_id_map]
-        if len(slugs) != 2 or slugs[0] == slugs[1]:
+        if len(slugs) != 2 or slugs[0] == slugs[1] or slugs[0] in junk_set or slugs[1] in junk_set:
             continue
 
         a, b = slugs[0], slugs[1]
@@ -1051,13 +1268,15 @@ def _mine_from_punct_variants(
     canonical_targets: set[str],
     known_general: set[str],
     *,
+    junk_artists: set[str] | None = None,
     min_norm_len: int = 7,
 ) -> list[tuple[str, str, str, int, float]]:
     """Pass 6: Matches underscore/hyphen-only artist variants using authoritative booru backing."""
     print("\n[*] Pass 6: Mining underscore/hyphen artist variants (source-verified)...")
+    junk_set = junk_artists or set()
     canon_by_norm: dict[str, set[str]] = defaultdict(set)
     for c_slug in canonical_targets:
-        if "(" in c_slug or ")" in c_slug or c_slug in known_general:
+        if "(" in c_slug or ")" in c_slug or c_slug in known_general or c_slug in junk_set:
             continue
         norm = ARTIST_PUNCT_RE.sub("", c_slug)
         if len(norm) >= min_norm_len:
@@ -1065,7 +1284,7 @@ def _mine_from_punct_variants(
 
     db_by_norm: dict[str, list[str]] = defaultdict(list)
     for slug in global_counts:
-        if "(" in slug or ")" in slug or slug in known_general:
+        if "(" in slug or ")" in slug or slug in known_general or slug in junk_set:
             continue
         norm = ARTIST_PUNCT_RE.sub("", slug)
         if len(norm) >= min_norm_len:
@@ -1233,9 +1452,14 @@ def run_mine_artists(args) -> None:
         print(f"[ERROR] Danbooru artist dump not found: {danbooru_path}")
         return
 
+    junk_artists = _load_junk_artists(getattr(args, "junk_artists", None))
+    if junk_artists is None:
+        return
+
     _, known_general, _, _ = load_tag_groups_metadata()
     existing_map, col_names = load_existing_artists_db(ADB_PATH)
     canonical_targets = set(existing_map.values())
+    known_artists_db = set(existing_map) | canonical_targets
     print(f"[INFO] Loaded {len(existing_map):,} existing entries from {ADB_PATH}.")
 
     all_candidates: list[tuple[str, str, str, int, float]] = []
@@ -1264,9 +1488,14 @@ def run_mine_artists(args) -> None:
                 or lookup_unresolved
             )
             if need_url_scan:
-                creator_artists, creator_trusted, artist_sample_urls = _scan_source_urls(
-                    pg_conn, trusted_booru_ids
-                )
+                (
+                    creator_artists,
+                    creator_trusted,
+                    artist_sample_urls,
+                    handle_targets,
+                    handle_total,
+                    non_source_partners,
+                ) = _scan_source_urls(pg_conn, trusted_booru_ids, junk_artists=junk_artists)
                 if not getattr(args, "skip_urls", False):
                     all_candidates.extend(
                         _mine_from_source_url_pivots(
@@ -1275,6 +1504,18 @@ def run_mine_artists(args) -> None:
                             global_counts,
                             trusted_counts,
                             canonical_targets,
+                            min_posts=min_posts,
+                        )
+                    )
+                    all_candidates.extend(
+                        _mine_from_source_handle_cooccurrence(
+                            handle_targets,
+                            handle_total,
+                            non_source_partners,
+                            trusted_counts,
+                            known_artists_db,
+                            known_general,
+                            junk_artists,
                             min_posts=min_posts,
                         )
                     )
@@ -1287,6 +1528,7 @@ def run_mine_artists(args) -> None:
                         trusted_counts,
                         trusted_booru_ids,
                         min_overlap=min_overlap,
+                        junk_artists=junk_artists,
                     )
                 )
 
@@ -1342,8 +1584,10 @@ def run_mine_artists(args) -> None:
                     slug
                     for slug in db_artist_slugs
                     if slug not in canonical_targets
+                    and (overwrite or slug not in existing_map)
                     and slug not in already_resolved
                     and slug not in known_general
+                    and slug not in junk_artists
                     and global_counts.get(slug, 0) >= api_min_posts
                 ]
                 unresolved.sort(key=lambda s: global_counts.get(s, 0), reverse=True)
@@ -1366,6 +1610,7 @@ def run_mine_artists(args) -> None:
                 global_counts,
                 canonical_targets,
                 known_general,
+                junk_artists=junk_artists,
             )
         )
 
@@ -1376,6 +1621,7 @@ def run_mine_artists(args) -> None:
         "danbooru_api_url": 4,
         "danbooru_artists_dump": 3,
         "source_url_pivot": 2,
+        "source_handle_alias": 2,
         "wiki_url_pivot": 2,
         "wiki_other_names": 1,
         "merged_cooccurrence": 1,
@@ -1388,7 +1634,12 @@ def run_mine_artists(args) -> None:
         canon = (
             _resolve_chain(raw_canon, danbooru_tag_aliases) if danbooru_tag_aliases else raw_canon
         )
-        if alias == canon or alias in known_general:
+        if (
+            alias == canon
+            or alias in known_general
+            or alias in junk_artists
+            or canon in junk_artists
+        ):
             continue
         prev = best_by_alias.get(alias)
         if prev is None or (source_rank.get(src, 0), samples, conf) > (

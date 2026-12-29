@@ -49,6 +49,9 @@ direct_import = true
 update_cache = true
 xattr = true
 
+# [mine-artists]
+# junk_artists = "logs/artist_audit/junk_artists.txt"
+
 [sync-pools]
 prune_empty = true
 

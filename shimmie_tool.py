@@ -1224,6 +1224,11 @@ def _add_mine_artists_parser(subparsers) -> None:
         "--danbooru-key", default=None, help="Optional Danbooru API key (or DANBOORU_API_KEY env)"
     )
     parser.add_argument(
+        "--junk-artists",
+        default=None,
+        help="Optional newline-delimited file of bot/staff/repost artist slugs to ignore across all passes",
+    )
+    parser.add_argument(
         "--overwrite",
         action="store_true",
         help="Allow updating existing rows in database/artists.db",
