@@ -61,9 +61,10 @@ def _init_dhash_db(db_path: Path = DHASH_INDEX_PATH) -> sqlite3.Connection:
 
 def _compute_thumb_dhash(
     task: tuple[int, str, int, int, Path],
-) -> tuple[int, str, int, int, str | None]:
+) -> tuple[int, str, int, int, str | None, bool]:
     """Worker function: computes 64-bit dHash hex string from a Shimmie2 WebP thumbnail."""
-    img_id, img_hash, orig_w, orig_h, thumb_path = task
+    img_id, img_hash, orig_w, orig_h, thumbs_dir = task
+    thumb_path = thumbs_dir / img_hash[0:2] / img_hash[2:4] / img_hash
     try:
         with Image.open(thumb_path) as im:
             if im.mode in ("RGBA", "LA") or "transparency" in im.info:
@@ -77,14 +78,16 @@ def _compute_thumb_dhash(
                 gray = im.convert("L")
             small = gray.resize((9, 8), Image.Resampling.BILINEAR)
             arr = np.asarray(small, dtype=np.int16)
+    except FileNotFoundError:
+        return img_id, img_hash, orig_w, orig_h, None, True
     except Exception:
-        return img_id, img_hash, orig_w, orig_h, None
+        return img_id, img_hash, orig_w, orig_h, None, False
 
     diff = (arr[:, 1:] > arr[:, :-1]).ravel()
     dhash = 0
     for bit in diff:
         dhash = (dhash << 1) | int(bit)
-    return img_id, img_hash, orig_w, orig_h, f"{dhash:016x}"
+    return img_id, img_hash, orig_w, orig_h, f"{dhash:016x}", False
 
 
 def _build_band_specs(max_hamming: int) -> list[tuple[int, int]]:
@@ -131,16 +134,18 @@ def _index_db_dhashes(
             cur.execute("SELECT id FROM tags WHERE tag = ANY(%s)", (exclude_tags,))
             exclude_tag_ids = [int(r[0]) for r in cur.fetchall()]
 
+        existing_ids = {
+            int(r[0]) for r in dhash_conn.execute("SELECT image_id FROM image_dhashes")
+        }
         last_id = start_id - 1
-        chunk_size = 10000
+        pg_chunk_size = 50000
+        commit_batch_size = 10000
         newly_indexed = 0
         missing_thumbs = 0
         scanned = 0
+        pending_tasks: list[tuple[int, str, int, int, Path]] = []
 
-        with (
-            ThreadPoolExecutor(max_workers=threads) as pool,
-            tqdm.tqdm(desc="Indexing dHashes", unit="img") as pbar,
-        ):
+        with tqdm.tqdm(desc="Scanning Postgres", unit="img", leave=False) as scan_bar:
             while True:
                 where_parts = ["i.id > %s", "i.width > 0", "i.height > 0"]
                 params: list[object] = [last_id]
@@ -158,7 +163,7 @@ def _index_db_dhashes(
                     )
                     params.append(exclude_tag_ids)
 
-                fetch_lim = min(chunk_size, limit - scanned) if limit else chunk_size
+                fetch_lim = min(pg_chunk_size, limit - scanned) if limit else pg_chunk_size
                 if fetch_lim <= 0:
                     break
                 params.append(fetch_lim)
@@ -180,55 +185,45 @@ def _index_db_dhashes(
 
                 last_id = int(rows[-1][0])
                 scanned += len(rows)
-                pbar.update(len(rows))
+                scan_bar.update(len(rows))
 
-                # Filter out IDs already present in dhash_index.db
-                ids = [int(r[0]) for r in rows]
-                existing_ids: set[int] = set()
-                for i in range(0, len(ids), 999):
-                    sub = ids[i : i + 999]
-                    placeholders = ",".join(["?"] * len(sub))
-                    existing_ids.update(
-                        int(r[0])
-                        for r in dhash_conn.execute(
-                            f"SELECT image_id FROM image_dhashes WHERE image_id IN ({placeholders})",
-                            sub,
-                        )
-                    )
-
-                tasks: list[tuple[int, str, int, int, Path]] = []
                 for iid, raw_h, w, h in rows:
                     img_id = int(iid)
                     if img_id in existing_ids or not raw_h:
                         continue
                     hsh = str(raw_h).strip().lower()
-                    t_path = thumbs_dir / hsh[0:2] / hsh[2:4] / hsh
-                    if t_path.is_file():
-                        tasks.append((img_id, hsh, int(w), int(h), t_path))
-                    else:
-                        missing_thumbs += 1
+                    if len(hsh) >= 4:
+                        pending_tasks.append((img_id, hsh, int(w), int(h), thumbs_dir))
 
-                if not tasks:
-                    continue
-
-                # Sort by MD5 hash so data/thumbs/p1/p2/hash reads are sequential on HDD
-                tasks.sort(key=lambda t: t[1])
-                to_insert = [
-                    (iid, hsh, w, h, dhex)
-                    for iid, hsh, w, h, dhex in pool.map(_compute_thumb_dhash, tasks)
-                    if dhex is not None
-                ]
-                if to_insert:
-                    dhash_conn.executemany(
-                        """
-                        INSERT OR REPLACE INTO image_dhashes (
-                            image_id, image_hash, width, height, dhash_hex
-                        ) VALUES (?, ?, ?, ?, ?)
-                        """,
-                        to_insert,
-                    )
-                    dhash_conn.commit()
-                    newly_indexed += len(to_insert)
+        if pending_tasks:
+            # Global MD5 sort so data/thumbs/xx/yy/ directories are visited sequentially on HDD
+            pending_tasks.sort(key=lambda t: t[1])
+            with (
+                ThreadPoolExecutor(max_workers=threads) as pool,
+                tqdm.tqdm(total=len(pending_tasks), desc="Indexing dHashes", unit="img") as pbar,
+            ):
+                for idx in range(0, len(pending_tasks), commit_batch_size):
+                    batch = pending_tasks[idx : idx + commit_batch_size]
+                    to_insert: list[tuple[int, str, int, int, str]] = []
+                    for iid, hsh, w, h, dhex, is_missing in pool.map(
+                        _compute_thumb_dhash, batch, chunksize=64
+                    ):
+                        if is_missing:
+                            missing_thumbs += 1
+                        elif dhex is not None:
+                            to_insert.append((iid, hsh, w, h, dhex))
+                    if to_insert:
+                        dhash_conn.executemany(
+                            """
+                            INSERT OR REPLACE INTO image_dhashes (
+                                image_id, image_hash, width, height, dhash_hex
+                            ) VALUES (?, ?, ?, ?, ?)
+                            """,
+                            to_insert,
+                        )
+                        dhash_conn.commit()
+                        newly_indexed += len(to_insert)
+                    pbar.update(len(batch))
 
     print(
         f"  -> Indexed {newly_indexed:,} new thumbnail(s) "

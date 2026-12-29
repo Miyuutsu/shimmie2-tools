@@ -345,8 +345,15 @@ def resolve_post(
                             write_xattr_pxhash(image, px_hash)
 
             if post is None:
-                cur.execute("SELECT * FROM posts WHERE pixel_hash = ?", (px_hash,))
-                row = cur.fetchone()
+                row = None
+                if px_hash:
+                    cur.execute("SELECT * FROM posts WHERE pixel_hash = ?", (px_hash,))
+                    px_rows = cur.fetchall()
+                    if px_rows:
+                        row = next(
+                            (r for r in px_rows if post_has_tags(row_to_post_dict(r))),
+                            px_rows[0],
+                        )
                 post = (
                     row_to_post_dict(row)
                     if row
