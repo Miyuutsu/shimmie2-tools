@@ -550,6 +550,11 @@ def _add_purge_parser(subparsers) -> None:
         help="Ignore #//whitelist: preservation tags for this purge run",
     )
     parser.add_argument(
+        "--no-cleanup",
+        action="store_true",
+        help="Skip auto-pruning newly empty pools and deleted cache rows after purge",
+    )
+    parser.add_argument(
         "--dry-run", action="store_true", help="Generate a report without deleting anything"
     )
 
@@ -1078,6 +1083,12 @@ def _add_dedup_db_parser(subparsers) -> None:
         help="Max worst 8x8 local RGB block MAE to reject censor bars/alts (Default: 2.0)",
     )
     parser.add_argument(
+        "--same-res-max-block-diff",
+        type=float,
+        default=None,
+        help="Optional stricter worst 8x8 block MAE specifically for [SAME_RES] pairs (Defaults to --max-block-diff)",
+    )
+    parser.add_argument(
         "--no-verify-rgb",
         action="store_true",
         help="Disable RGB pixel verification and trust raw dHash matches only",
@@ -1092,6 +1103,11 @@ def _add_dedup_db_parser(subparsers) -> None:
         "--merge-to-master",
         action="store_true",
         help="Copy unique tags, higher-priority source, rating, and pool entries from downscales to masters",
+    )
+    parser.add_argument(
+        "--purge",
+        action="store_true",
+        help="After tagging/merging in live mode, chain into purge for <tag-prefix>:downscale (whitelist disabled, prompts YES)",
     )
     parser.add_argument(
         "--include-videos",
@@ -1397,6 +1413,127 @@ def _add_add_rule_parser(subparsers) -> None:
         "--dry-run",
         action="store_true",
         help="Preview changes without modifying SQLite or PostgreSQL",
+    )
+
+
+def _add_maintain_parser(subparsers) -> None:
+    """Adds the unified maintain orchestrator command."""
+    parser = subparsers.add_parser(
+        "maintain",
+        help="Run ordered live-DB maintenance steps (dicts, curate, dedup, repair, pools) inheriting per-tool TOML defaults",
+        formatter_class=ColorHelpFormatter,
+    )
+    parser.add_argument("--spath", required=True, help="Path to Shimmie2 root")
+    parser.add_argument(
+        "--user",
+        default=None,
+        help="Shimmie2 username for history/pool entries (Defaults to config user)",
+    )
+    parser.add_argument(
+        "--steps",
+        default="dicts,curate",
+        help='Comma-separated steps or groups: artists, characters, booru, curate, dedup, repair, pools, dicts, all (Default: "dicts,curate")',
+    )
+    parser.add_argument(
+        "--skip",
+        default="",
+        help="Comma-separated steps or groups to exclude from --steps (e.g., --steps all --skip booru)",
+    )
+    parser.add_argument(
+        "--api-lookup-unresolved",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="For artists step: query Danbooru /artists.json for unresolved slugs (Default: inherit [mine-artists])",
+    )
+    parser.add_argument(
+        "--junk-artists",
+        default=None,
+        help="For artists step: override junk-artists ignore file (Default: inherit [mine-artists])",
+    )
+    parser.add_argument(
+        "--include-series-implications",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="For characters step: sync series->series parent implications (Default: True)",
+    )
+    parser.add_argument(
+        "--hydrate-posts",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="For booru step: also run Stage B post hydration (--only-tagme) into posts_cache.db",
+    )
+    parser.add_argument(
+        "--rewrites-only",
+        action="store_true",
+        help="For curate step: fast alias/drop-only pass (skips additive character->series / series->series implications)",
+    )
+    parser.add_argument(
+        "--include-same-res",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="For dedup step: include same-resolution re-encodes (Default: True)",
+    )
+    parser.add_argument(
+        "--global-scan",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="For dedup step: match globally across all artists & artist:tagme (Default: inherit [dedup-db])",
+    )
+    parser.add_argument(
+        "--skip-index",
+        action="store_true",
+        help="For dedup step: skip Pass 1 thumbnail dHashing and use cached dhash_index.db",
+    )
+    parser.add_argument(
+        "--merge-to-master",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="For dedup step: merge tags/source/rating/pools from duplicates onto masters (Default: True)",
+    )
+    parser.add_argument(
+        "--purge",
+        action="store_true",
+        help="For dedup step: chain into interactive YES-confirmed purge of triage:downscale in live mode",
+    )
+    parser.add_argument(
+        "--repair-steps",
+        default="counts,prune-caches",
+        help='For repair step: comma-separated repair-db steps (Default: "counts,prune-caches")',
+    )
+    parser.add_argument(
+        "--pool-tags",
+        "--pool-tag",
+        dest="pool_tags",
+        default=None,
+        help='For pools step: comma-separated timeline bucket(s) to sync (e.g., "paid_reward,twitter,pixiv"; Default: inherit [sync-pools])',
+    )
+    parser.add_argument(
+        "--replace-pools",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="For pools step: pass --replace to sync-pools",
+    )
+    parser.add_argument(
+        "--from-sources",
+        action="store_true",
+        help="For pools step: run sync-pools --from-sources (multi-page Pixiv/platform pools) instead of timeline buckets",
+    )
+    parser.add_argument(
+        "--prune-empty",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="For pools step: delete 0-post pools (Default: True)",
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        help="Optional thread count override for parallel steps like dedup (Default: inherit [defaults] / tool config)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Propagate --dry-run to every selected maintenance step",
     )
 
 
@@ -2055,6 +2192,7 @@ def setup_parser():
     _add_tag_dump_parser(subparsers)
     _add_triage_parser(subparsers)
     _add_dedup_db_parser(subparsers)
+    _add_maintain_parser(subparsers)
     _add_mine_artists_parser(subparsers)
     _add_triage_db_parser(subparsers)
     _add_export_posts_parser(subparsers)
@@ -2066,6 +2204,17 @@ def setup_parser():
     cfg_path, cfg_explicit = _resolve_config_path(sys.argv[1:])
     config_data = _load_toml_config(cfg_path, explicit=cfg_explicit)
     _apply_toml_defaults(subparsers, config_data, sys.argv[1:])
+    if "maintain" in subparsers.choices:
+        sub_defaults = {}
+        for cmd_name, sp in subparsers.choices.items():
+            if cmd_name == "maintain":
+                continue
+            d = dict(sp._defaults)
+            for action in sp._actions:
+                if action.dest != "help":
+                    d[action.dest] = action.default
+            sub_defaults[cmd_name] = d
+        subparsers.choices["maintain"].set_defaults(_subcommand_defaults=sub_defaults)
     if cfg_log_dir := config_data.get("defaults", {}).get("log_dir"):
         parser.set_defaults(log_dir=str(cfg_log_dir))
 
@@ -2168,6 +2317,10 @@ def _dispatch(args, parser_csv) -> None:
         from tools import dedup_db
 
         dedup_db.run_dedup_db(args)
+    elif args.command == "maintain":
+        from tools import maintain
+
+        maintain.run_maintain(args)
     elif args.command == "mine-artists":
         from tools import mine_artists
 

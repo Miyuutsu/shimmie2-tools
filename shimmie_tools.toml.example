@@ -40,7 +40,8 @@ max_hamming = 1
 min_area_ratio = 1.25
 max_ratio_diff = 0.025
 max_mae = 1.5
-max_block_diff = 2.0
+max_block_diff = 1.8
+same_res_max_block_diff = 1.6
 
 [make-csv]
 threads = 4
@@ -67,3 +68,9 @@ layout = "flat"            # flat | by-artist
 # sankaku_token = ""
 # api_delay = 0.3
 # chunk_size = 100
+
+# [maintain]
+# steps = "dicts,curate"
+# api_lookup_unresolved = true
+# global_scan = true
+# pool_tags = "paid_reward,twitter,pixiv"

@@ -134,9 +134,7 @@ def _index_db_dhashes(
             cur.execute("SELECT id FROM tags WHERE tag = ANY(%s)", (exclude_tags,))
             exclude_tag_ids = [int(r[0]) for r in cur.fetchall()]
 
-        existing_ids = {
-            int(r[0]) for r in dhash_conn.execute("SELECT image_id FROM image_dhashes")
-        }
+        existing_ids = {int(r[0]) for r in dhash_conn.execute("SELECT image_id FROM image_dhashes")}
         last_id = start_id - 1
         pg_chunk_size = 50000
         commit_batch_size = 10000
@@ -629,6 +627,7 @@ def _verify_downscale_pairs_rgb(
     threads: int,
     max_mae: float,
     max_block_diff: float,
+    same_res_max_block_diff: float | None = None,
 ) -> tuple[
     dict[int, tuple[int, int, int, int, int, int, str]],
     dict[int, tuple[float, float]],
@@ -638,9 +637,14 @@ def _verify_downscale_pairs_rgb(
     if not pairs:
         return {}, {}, 0
 
+    sr_blk_note = (
+        f", same_res_max_block_diff={same_res_max_block_diff:.2f}"
+        if same_res_max_block_diff is not None and same_res_max_block_diff != max_block_diff
+        else ""
+    )
     print(
         f"\n=== Pass 2B: RGB Pixel Verification "
-        f"(max_mae={max_mae:.2f}, max_block_diff={max_block_diff:.2f}) ==="
+        f"(max_mae={max_mae:.2f}, max_block_diff={max_block_diff:.2f}{sr_blk_note}) ==="
     )
 
     all_ids = list({*pairs.keys(), *(info[0] for info in pairs.values())})
@@ -686,7 +690,13 @@ def _verify_downscale_pairs_rgb(
             abs_diff = np.abs(s_arr - m_arr)
             global_mae = float(abs_diff.mean())
             worst_block = float(abs_diff.reshape(16, 8, 16, 8, 3).mean(axis=(1, 3, 4)).max())
-            passed = global_mae <= max_mae and worst_block <= max_block_diff
+            _, sw, sh, mw, mh, _, _ = pairs[sid]
+            blk_limit = (
+                same_res_max_block_diff
+                if (same_res_max_block_diff is not None and sw == mw and sh == mh)
+                else max_block_diff
+            )
+            passed = global_mae <= max_mae and worst_block <= blk_limit
             results.append((sid, passed, global_mae, worst_block))
         return results
 
@@ -1038,6 +1048,7 @@ def run_dedup_db(args) -> None:
     index_only = bool(getattr(args, "index_only", False))
     skip_index = bool(getattr(args, "skip_index", False))
     merge_to_master = bool(getattr(args, "merge_to_master", False))
+    do_purge = bool(getattr(args, "purge", False))
     log_path = resolve_log_path(
         getattr(args, "log", None),
         "dedup_db_dry_run.log" if dry_run else "dedup_db.log",
@@ -1045,6 +1056,7 @@ def run_dedup_db(args) -> None:
 
     dhash_conn = _init_dhash_db(DHASH_INDEX_PATH)
     affected_tag_ids: set[int] = set()
+    tagged_pairs_count = 0
 
     try:
         if not skip_index:
@@ -1063,6 +1075,8 @@ def run_dedup_db(args) -> None:
             threads = getattr(args, "threads", max(1, (os.cpu_count() or 1) // 2))
             max_mae = float(getattr(args, "max_mae", 1.5))
             max_block_diff = float(getattr(args, "max_block_diff", 2.0))
+            raw_sr_blk = getattr(args, "same_res_max_block_diff", None)
+            same_res_max_block_diff = float(raw_sr_blk) if raw_sr_blk is not None else None
             pairs, rgb_metrics, rgb_rejected = _verify_downscale_pairs_rgb(
                 dhash_conn,
                 thumbs_dir,
@@ -1070,6 +1084,7 @@ def run_dedup_db(args) -> None:
                 threads=threads,
                 max_mae=max_mae,
                 max_block_diff=max_block_diff,
+                same_res_max_block_diff=same_res_max_block_diff,
             )
 
         pairs, chained_ids = _collapse_transitive_chains(dhash_conn, pairs)
@@ -1168,6 +1183,7 @@ def run_dedup_db(args) -> None:
                         page_size=10000,
                     )
                     pg_conn.commit()
+                    tagged_pairs_count = len(pairs)
                     print(f"[✓] Tagged {len(pairs):,} post(s) with '{downscale_tag}'.")
 
                     if merge_to_master:
@@ -1197,3 +1213,25 @@ def run_dedup_db(args) -> None:
         dhash_conn.close()
 
     print(f"\n[✓] dedup-db complete. Log: {log_path.resolve()}")
+
+    if do_purge:
+        if dry_run:
+            print("[INFO] --purge skipped during --dry-run.")
+        elif tagged_pairs_count > 0:
+            from types import SimpleNamespace
+
+            from tools import purge as purge_mod
+
+            print(f"\n[*] Chaining into purge for '{downscale_tag}' (whitelist disabled)...")
+            purge_mod.purge_images(
+                SimpleNamespace(
+                    spath=args.spath,
+                    blacklist="blacklist.txt",
+                    tag=downscale_tag,
+                    ignore_whitelist=True,
+                    dry_run=False,
+                    no_cleanup=False,
+                )
+            )
+        else:
+            print("[INFO] --purge skipped (0 duplicates tagged).")

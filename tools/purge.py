@@ -1,6 +1,7 @@
 """Purges images matching blacklist.txt rules from Shimmie2 PostgreSQL and disk."""
 
 import re
+import sqlite3
 from collections import defaultdict
 from pathlib import Path
 
@@ -8,6 +9,7 @@ import psycopg2
 import tqdm
 
 from functions.common import (
+    DB_DIR,
     ROOT_DIR,
     BlacklistConfig,
     expand_tags_for_blacklist,
@@ -203,11 +205,87 @@ def _write_dry_run_report(
     )
 
 
+def _prune_local_caches_for_deleted(
+    deleted_ids: list[int],
+    deleted_hashes: list[str],
+    *,
+    vacuum_threshold: int = 5000,
+) -> None:
+    """Removes purged post IDs/hashes from local dhash_index.db and triage_db_state.db."""
+    if not deleted_ids and not deleted_hashes:
+        return
+
+    norm_hashes = [h.strip().lower() for h in deleted_hashes if h and h.strip()]
+
+    dhash_db = DB_DIR / "dhash_index.db"
+    if dhash_db.is_file() and deleted_ids:
+        with sqlite3.connect(dhash_db) as sconn:
+            tables = {
+                r[0] for r in sconn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            rm_dh = 0
+            rm_dp = 0
+            if "image_dhashes" in tables:
+                for i in range(0, len(deleted_ids), 900):
+                    chunk = deleted_ids[i : i + 900]
+                    ph = ",".join("?" * len(chunk))
+                    rm_dh += sconn.execute(
+                        f"DELETE FROM image_dhashes WHERE image_id IN ({ph})", chunk
+                    ).rowcount
+            if "downscale_pairs" in tables:
+                for i in range(0, len(deleted_ids), 450):
+                    chunk = deleted_ids[i : i + 450]
+                    ph = ",".join("?" * len(chunk))
+                    rm_dp += sconn.execute(
+                        f"DELETE FROM downscale_pairs WHERE small_id IN ({ph}) OR master_id IN ({ph})",
+                        (*chunk, *chunk),
+                    ).rowcount
+            if rm_dh or rm_dp:
+                sconn.commit()
+                if rm_dh + rm_dp >= vacuum_threshold:
+                    sconn.execute("VACUUM")
+                print(
+                    f"  -> Pruned dhash_index.db: -{rm_dh:,} image_dhashes, -{rm_dp:,} downscale_pairs."
+                )
+
+    triage_db = DB_DIR / "triage_db_state.db"
+    if triage_db.is_file() and (deleted_ids or norm_hashes):
+        with sqlite3.connect(triage_db) as sconn:
+            tables = {
+                r[0] for r in sconn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            rm_tp = 0
+            rm_sc = 0
+            if "triaged_posts" in tables and deleted_ids:
+                for i in range(0, len(deleted_ids), 900):
+                    chunk = deleted_ids[i : i + 900]
+                    ph = ",".join("?" * len(chunk))
+                    rm_tp += sconn.execute(
+                        f"DELETE FROM triaged_posts WHERE image_id IN ({ph})", chunk
+                    ).rowcount
+            if "triage_scores" in tables and norm_hashes:
+                for i in range(0, len(norm_hashes), 900):
+                    chunk = norm_hashes[i : i + 900]
+                    ph = ",".join("?" * len(chunk))
+                    rm_sc += sconn.execute(
+                        f"DELETE FROM triage_scores WHERE image_hash IN ({ph})", chunk
+                    ).rowcount
+            if rm_tp or rm_sc:
+                sconn.commit()
+                if rm_tp + rm_sc >= vacuum_threshold:
+                    sconn.execute("VACUUM")
+                print(
+                    f"  -> Pruned triage_db_state.db: -{rm_tp:,} triaged_posts, -{rm_sc:,} triage_scores."
+                )
+
+
 def _execute_purge(
     conn,
     cur,
     trash_images: list[tuple[int, str, str, list[str]]],
     shimmie_root: Path,
+    *,
+    cleanup: bool = True,
 ) -> None:
     """Commits PostgreSQL deletions and tag count updates first, then unlinks physical files from disk."""
     images_dir = shimmie_root / "data" / "images"
@@ -252,6 +330,13 @@ def _execute_purge(
             """,
             (affected_pool_ids,),
         )
+        if cleanup:
+            cur.execute(
+                "DELETE FROM pools WHERE id = ANY(%s) AND posts <= 0 RETURNING id",
+                (affected_pool_ids,),
+            )
+            if pruned_pools := cur.fetchall():
+                print(f"  -> Pruned {len(pruned_pools):,} newly empty pool(s).")
 
     print("\n[Step 2/3] Updating Shimmie tag UI counts and pruning orphans...")
     recalculate_tag_counts(cur, affected_tag_ids, prune_orphans=True)
@@ -260,7 +345,9 @@ def _execute_purge(
     print("\n[Step 3/3] Deleting physical files from disk...")
     deleted_files = 0
     disk_failures = []
-    for _, hsh, *_ in tqdm.tqdm(trash_images, desc="Files Purged", unit="file"):
+    # Sort by MD5 hash so data/images/xx/yy/ and data/thumbs/xx/yy/ unlinks stay sequential on HDD
+    ordered_trash = sorted(trash_images, key=lambda item: (item[1] or "").lower())
+    for _, hsh, *_ in tqdm.tqdm(ordered_trash, desc="Files Purged", unit="file"):
         if not _is_safe_hash(hsh):
             print(f"\n[WARNING] Skipping invalid hash format on disk: {hsh!r}")
             continue
@@ -284,6 +371,10 @@ def _execute_purge(
             print(f"  - {f}")
         if len(disk_failures) > 10:
             print(f"  ... and {len(disk_failures) - 10} more")
+
+    if cleanup:
+        print("\n[Cleanup] Pruning deleted rows from local SQLite caches...")
+        _prune_local_caches_for_deleted(img_ids_to_drop, [hsh for _, hsh, *_ in trash_images])
 
     print(
         f"\n[✓] Purge Complete: Destroyed {len(img_ids_to_drop):,} DB entries and {deleted_files:,} image files."
@@ -395,4 +486,10 @@ def purge_images(args) -> None:
             print("Aborting.")
             return
 
-        _execute_purge(conn, cur, trash_images, shimmie_root)
+        _execute_purge(
+            conn,
+            cur,
+            trash_images,
+            shimmie_root,
+            cleanup=not bool(getattr(args, "no_cleanup", False)),
+        )
