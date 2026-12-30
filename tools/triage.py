@@ -291,6 +291,7 @@ _PROFILE_CLI_KEYS = frozenset(
         "extends",
         "profile",
         "fluffy",
+        "truefluff",
         "path",
         "spath",
         "fluff_dir",
@@ -328,6 +329,22 @@ class TriageProfile:
     bucket_rejects: bool = False
     use_truefluff: bool = False
     comic_to_fluff_bucket: bool = False
+    # Stage & sidecar toggles (allows deterministic/CPU-only profiles in TOML)
+    skip_stage1: bool = False
+    skip_stage2: bool = False
+    skip_stage3: bool = False
+    write_keep_sidecars: bool = True
+    write_reject_sidecars: bool = True
+    # Granular Stage 2 deterministic checks
+    dedup_downscales: bool = False
+    check_corrupt: bool = True
+    check_thumb_only: bool = True
+    check_reso_fluff: bool = True
+    check_thumb_fluff: bool = True
+    check_min_long_side: bool = True
+    check_min_size: bool = True
+    check_aspect_ratio: bool = True
+    check_exif: bool = True
     # Stage 3A SigLIP short-circuit
     s3a_fluff_sum: float = 0.65
     s3a_realism_shortcircuit: bool = False
@@ -525,9 +542,25 @@ def _build_loose_profile() -> TriageProfile:
     )
 
 
+def _build_truefluff_profile() -> TriageProfile:
+    """Returns the CPU-only Stage 2 deterministic profile (no MD5/GPU/sidecars; bucketed -truefluff)."""
+    return TriageProfile(
+        name="truefluff",
+        bucket_rejects=True,
+        use_truefluff=True,
+        comic_to_fluff_bucket=True,
+        skip_stage1=True,
+        skip_stage3=True,
+        write_keep_sidecars=False,
+        write_reject_sidecars=False,
+        dedup_downscales=True,
+    )
+
+
 BUILTIN_PROFILES = {
     "strict": _build_strict_profile,
     "loose": _build_loose_profile,
+    "truefluff": _build_truefluff_profile,
 }
 
 _STRICT_PROFILE_SINGLETON = _build_strict_profile()
@@ -539,6 +572,7 @@ def resolve_triage_profile(
     toml_profiles: dict[str, object] | None = None,
     *,
     bucket_override: bool | None = None,
+    dedup_override: bool | None = None,
 ) -> TriageProfile:
     """Resolves a built-in or TOML-defined [triage.profiles.<name>] profile (with extends support)."""
     target = (profile_name or "strict").strip().lower()
@@ -617,6 +651,8 @@ def resolve_triage_profile(
 
     if bucket_override is not None:
         profile.bucket_rejects = bucket_override
+    if dedup_override is not None:
+        profile.dedup_downscales = dedup_override
 
     return profile
 
@@ -1457,6 +1493,14 @@ def _evaluate_stage2_file(
     thumb_fluff: set[int] | None = None,
     min_long_side: int = 0,
     reso_protect: set[tuple[int, int]] | None = None,
+    *,
+    check_corrupt: bool = True,
+    check_reso_fluff: bool = True,
+    check_thumb_fluff: bool = True,
+    check_min_long_side: bool = True,
+    check_min_size: bool = True,
+    check_aspect_ratio: bool = True,
+    check_exif: bool = True,
 ) -> tuple[TriageVerdict | None, float]:
     """Single-open header inspection returning (fluff_verdict_or_None, aspect_ratio)."""
     if cached_meta := read_xattr_media_meta(file_path):
@@ -1480,10 +1524,12 @@ def _evaluate_stage2_file(
             write_xattr_media_meta(file_path, width, height, camera_info)
 
     if not width or not height:
-        return (
-            TriageVerdict(file_path, "FLUFF", "Stage 2 (Geometry)", "corrupt_or_unreadable"),
-            1.0,
-        )
+        if check_corrupt:
+            return (
+                TriageVerdict(file_path, "FLUFF", "Stage 2 (Geometry)", "corrupt_or_unreadable"),
+                1.0,
+            )
+        return None, 1.0
 
     w_over_h = width / height
     shortest = min(width, height)
@@ -1493,7 +1539,9 @@ def _evaluate_stage2_file(
     is_reso_protected = bool(reso_protect and (width, height) in reso_protect)
 
     if not is_reso_protected:
-        if any(abs(width - rw) <= 2 and abs(height - rh) <= 2 for rw, rh in reso_fluff):
+        if check_reso_fluff and any(
+            abs(width - rw) <= 2 and abs(height - rh) <= 2 for rw, rh in reso_fluff
+        ):
             return (
                 TriageVerdict(
                     file_path,
@@ -1504,7 +1552,7 @@ def _evaluate_stage2_file(
                 w_over_h,
             )
 
-        if thumb_fluff and is_image and longest in thumb_fluff:
+        if check_thumb_fluff and thumb_fluff and is_image and longest in thumb_fluff:
             return (
                 TriageVerdict(
                     file_path,
@@ -1515,7 +1563,7 @@ def _evaluate_stage2_file(
                 w_over_h,
             )
 
-        if min_long_side > 0 and is_image and longest < min_long_side:
+        if check_min_long_side and min_long_side > 0 and is_image and longest < min_long_side:
             return (
                 TriageVerdict(
                     file_path,
@@ -1526,7 +1574,7 @@ def _evaluate_stage2_file(
                 w_over_h,
             )
 
-        if shortest < min_size:
+        if check_min_size and min_size > 0 and shortest < min_size:
             return (
                 TriageVerdict(
                     file_path,
@@ -1537,7 +1585,7 @@ def _evaluate_stage2_file(
                 w_over_h,
             )
 
-        if ratio > max_ratio or w_over_h >= 2.65:
+        if check_aspect_ratio and (ratio > max_ratio or w_over_h >= 2.65):
             return (
                 TriageVerdict(
                     file_path,
@@ -1548,7 +1596,7 @@ def _evaluate_stage2_file(
                 w_over_h,
             )
 
-    if camera_info:
+    if check_exif and camera_info:
         return (
             TriageVerdict(
                 file_path,
@@ -2549,6 +2597,8 @@ def _route_file_and_sidecar(
     marked_dirs: set[Path] | None = None,
     has_sibling: bool = False,
     profile_name: str = "",
+    write_keep_sidecars: bool = True,
+    write_reject_sidecars: bool = True,
 ) -> str:
     """Moves rejected/comic files to their mirrored (or bucketed) side-directories and writes sidecars."""
     src_path = verdict.file_path
@@ -2556,9 +2606,10 @@ def _route_file_and_sidecar(
         return ""
 
     if verdict.category == "KEEP":
-        _write_unified_sidecar(
-            src_path, verdict, use_full_name=has_sibling, profile_name=profile_name
-        )
+        if write_keep_sidecars:
+            _write_unified_sidecar(
+                src_path, verdict, use_full_name=has_sibling, profile_name=profile_name
+            )
         return ""
 
     if verdict.category == "TRUEFLUFF":
@@ -2590,9 +2641,10 @@ def _route_file_and_sidecar(
     if old_sidecar.is_file() and _is_triage_sidecar(old_sidecar) and not has_sibling:
         old_sidecar.unlink()
 
-    _write_unified_sidecar(
-        dst_path, verdict, use_full_name=use_full_name, profile_name=profile_name
-    )
+    if write_reject_sidecars:
+        _write_unified_sidecar(
+            dst_path, verdict, use_full_name=use_full_name, profile_name=profile_name
+        )
     return bucket
 
 
@@ -2617,19 +2669,25 @@ class _StreamingTriageLogger:
         self.total_scanned = total_scanned
         self.dry_run = dry_run
 
-        self.log_path = (base_dir / "triage_dry_run.log") if dry_run else (fluff_dir / "triage.log")
+        log_root = (
+            truefluff_dir
+            if (profile.use_truefluff and profile.skip_stage3 and truefluff_dir is not None)
+            else fluff_dir
+        )
+        self.log_path = (base_dir / "triage_dry_run.log") if dry_run else (log_root / "triage.log")
         self.summary_path = (
             (base_dir / "triage_summary_dry_run.log")
             if dry_run
-            else (fluff_dir / "triage_summary.log")
+            else (log_root / "triage_summary.log")
         )
         self.existing_log_path = (
             (base_dir / "existing_fluff_dry_run.log")
             if dry_run
-            else (fluff_dir / "existing_fluff.log")
+            else (log_root / "existing_fluff.log")
         )
 
         self.kept_s1 = 0
+        self.kept_s2 = 0
         self.kept_s3 = 0
         self.comics = 0
         self.truefluff_buckets: Counter[str] = Counter()
@@ -2650,9 +2708,10 @@ class _StreamingTriageLogger:
         self._log_f.write(f"Source Directory:       {base_dir}\n")
         if profile.use_truefluff and truefluff_dir is not None:
             self._log_f.write(f"TrueFluff Destination:  {truefluff_dir}\n")
-        if not profile.comic_to_fluff_bucket:
+        if not profile.comic_to_fluff_bucket and not profile.skip_stage3:
             self._log_f.write(f"Comic Destination:      {comic_dir}\n")
-        self._log_f.write(f"Fluff Destination:      {fluff_dir}\n")
+        if not (profile.use_truefluff and profile.skip_stage3):
+            self._log_f.write(f"Fluff Destination:      {fluff_dir}\n")
         self._log_f.write(f"Total Files Scanned:    {total_scanned:,}\n\n")
 
     def record(self, verdict: TriageVerdict, md5: str = "") -> None:
@@ -2662,6 +2721,8 @@ class _StreamingTriageLogger:
         if verdict.category == "KEEP":
             if verdict.stage.startswith("Stage 1"):
                 self.kept_s1 += 1
+            elif verdict.stage.startswith("Stage 2"):
+                self.kept_s2 += 1
             else:
                 self.kept_s3 += 1
         elif verdict.category == "COMIC":
@@ -2728,17 +2789,18 @@ class _StreamingTriageLogger:
         ]
         if self.profile.use_truefluff and self.truefluff_dir is not None:
             summary_lines.append(f"TrueFluff Destination:  {self.truefluff_dir}")
-        if not self.profile.comic_to_fluff_bucket:
+        if not self.profile.comic_to_fluff_bucket and not self.profile.skip_stage3:
             summary_lines.append(f"Comic Destination:      {self.comic_dir}")
-        summary_lines.extend(
-            [
-                f"Fluff Destination:      {self.fluff_dir}",
-                f"Total Files Scanned:    {self.total_scanned:,}",
-                f"Kept (Stage 1 MD5):     {self.kept_s1:,}",
-                f"Kept (Stage 3 Art):     {self.kept_s3:,}",
-            ]
-        )
-        if not self.profile.comic_to_fluff_bucket:
+        if not (self.profile.use_truefluff and self.profile.skip_stage3) or fluff_total:
+            summary_lines.append(f"Fluff Destination:      {self.fluff_dir}")
+        summary_lines.append(f"Total Files Scanned:    {self.total_scanned:,}")
+        if not self.profile.skip_stage1 or self.kept_s1:
+            summary_lines.append(f"Kept (Stage 1 MD5):     {self.kept_s1:,}")
+        if self.profile.skip_stage3 or self.kept_s2:
+            summary_lines.append(f"Kept (Stage 2 Pass):    {self.kept_s2:,}")
+        if not self.profile.skip_stage3 or self.kept_s3:
+            summary_lines.append(f"Kept (Stage 3 Art):     {self.kept_s3:,}")
+        if not self.profile.comic_to_fluff_bucket and (not self.profile.skip_stage3 or self.comics):
             summary_lines.append(
                 f"Routed to Comic:        {self.comics:,} ({self.existing_comic:,} already in Shimmie2)"
             )
@@ -2746,12 +2808,11 @@ class _StreamingTriageLogger:
             summary_lines.append(
                 f"Routed to TrueFluff:    {truefluff_total:,} ({self.existing_truefluff:,} already in Shimmie2)"
             )
-        summary_lines.extend(
-            [
-                f"Routed to Fluff:        {fluff_total:,} ({self.existing_fluff:,} already in Shimmie2)",
-                "",
-            ]
-        )
+        if not (self.profile.use_truefluff and self.profile.skip_stage3) or fluff_total:
+            summary_lines.append(
+                f"Routed to Fluff:        {fluff_total:,} ({self.existing_fluff:,} already in Shimmie2)"
+            )
+        summary_lines.append("")
         if self.truefluff_buckets:
             summary_lines.append(f"=== TRUEFLUFF BUCKETS ({truefluff_total:,} files) ===")
             for b_name, cnt in self.truefluff_buckets.most_common():
@@ -2786,14 +2847,18 @@ def run_triage(args) -> None:
         print(f"[ERROR] Target directory not found: {base_dir}")
         return
 
-    raw_profile_name = (
-        "loose" if getattr(args, "fluffy", False) else getattr(args, "profile", "strict")
-    )
+    if getattr(args, "truefluff", False):
+        raw_profile_name = "truefluff"
+    elif getattr(args, "fluffy", False):
+        raw_profile_name = "loose"
+    else:
+        raw_profile_name = getattr(args, "profile", "strict")
     try:
         profile = resolve_triage_profile(
             str(raw_profile_name or "strict"),
             getattr(args, "toml_profiles", None),
             bucket_override=getattr(args, "bucket_rejects", None),
+            dedup_override=getattr(args, "dedup_downscales", None),
         )
     except ValueError as exc:
         print(f"[ERROR] {exc}")
@@ -2885,12 +2950,29 @@ def run_triage(args) -> None:
     print(f"📁  Source Path:      {base_dir}")
     if profile.use_truefluff:
         print(f"🔥  TrueFluff Root:   {truefluff_dir}{bucket_suffix}")
-    if not profile.comic_to_fluff_bucket:
+    if not profile.comic_to_fluff_bucket and not profile.skip_stage3:
         print(f"📚  Comic Side-Dir:   {comic_dir}{bucket_suffix}")
-    print(f"🗑️  Fluff Side-Dir:   {fluff_dir}{bucket_suffix}")
+    if not (profile.use_truefluff and profile.skip_stage3):
+        print(f"🗑️  Fluff Side-Dir:   {fluff_dir}{bucket_suffix}")
+    skipped_stages = [
+        lbl
+        for lbl, flag in (
+            ("Stage 1 (MD5)", profile.skip_stage1),
+            ("Stage 2 (Deterministic)", profile.skip_stage2),
+            ("Stage 3 (GPU AI)", profile.skip_stage3),
+        )
+        if flag
+    ]
+    if skipped_stages:
+        print(f"⏭️  Skipped Stages:   {', '.join(skipped_stages)}")
+    if not profile.write_keep_sidecars or not profile.write_reject_sidecars:
+        print(
+            f"📝  Sidecars:         keep={profile.write_keep_sidecars}, "
+            f"reject={profile.write_reject_sidecars}"
+        )
     if is_fast_retriage:
         print("⚡  Mode:             Fast Retriage (re-evaluating cached sidecar scores)")
-    if not allow_s3a_shortcircuit:
+    if not allow_s3a_shortcircuit and not profile.skip_stage3:
         print(
             "🔬  Stage 3A:         Short-circuit disabled (full EVA02 tagging on all Stage 3 files)"
         )
@@ -2953,14 +3035,21 @@ def run_triage(args) -> None:
                 marked_dirs=marked_dirs,
                 has_sibling=_is_multi(verdict.file_path),
                 profile_name=profile.name,
+                write_keep_sidecars=profile.write_keep_sidecars,
+                write_reject_sidecars=profile.write_reject_sidecars,
             )
         logger.record(verdict, md5=existing_md5_by_path.get(verdict.file_path, ""))
 
     try:
         # --- Stage 1: Fast Bulk MD5-Only Lookup (Zero Image Decoding) ---
-        if ignore_existing:
+        if ignore_existing or profile.skip_stage1:
+            why_s1 = (
+                "--ignore-existing"
+                if ignore_existing
+                else f"profile '{profile.name}' (skip_stage1=true)"
+            )
             print(
-                f"[Stage 1/3] Bypassed (--ignore-existing): all {len(candidates):,} files advancing to Stage 2."
+                f"[Stage 1/3] Skipped ({why_s1}): all {len(candidates):,} files advancing to Stage 2."
             )
             stage2_candidates = list(candidates)
         else:
@@ -3023,6 +3112,8 @@ def run_triage(args) -> None:
                             marked_dirs=marked_dirs,
                             has_sibling=_is_multi(f_path),
                             profile_name=profile.name,
+                            write_keep_sidecars=profile.write_keep_sidecars,
+                            write_reject_sidecars=profile.write_reject_sidecars,
                         )
                     logger.record(v_s1, md5=md5_low)
                 else:
@@ -3038,9 +3129,20 @@ def run_triage(args) -> None:
 
         # --- Stage 2: Single-Open Header Geometry, Fixed Resolution & Camera EXIF ---
         stage3_candidates: list[Path] = []
-        if stage2_candidates:
+        if stage2_candidates and profile.skip_stage2 and not is_fast_retriage:
+            print(
+                f"\n[Stage 2/3] Skipped by profile '{profile.name}' (skip_stage2=true): "
+                f"{len(stage2_candidates):,} file(s) advancing."
+            )
+            stage3_candidates = list(stage2_candidates)
+        elif stage2_candidates:
             thumb_fluffed = 0
-            if thumb_only_paths and not protect_thumbs:
+            if (
+                not profile.skip_stage2
+                and profile.check_thumb_only
+                and thumb_only_paths
+                and not protect_thumbs
+            ):
                 remaining_s2: list[Path] = []
                 for f_path in stage2_candidates:
                     if os.path.abspath(f_path) in thumb_only_paths:
@@ -3074,31 +3176,56 @@ def run_triage(args) -> None:
                     )
 
             downscale_map: dict[Path, tuple[tuple[int, int], Path, tuple[int, int], int]] = {}
-            if getattr(args, "dedup_downscales", False) and stage2_candidates:
+            if not profile.skip_stage2 and profile.dedup_downscales and stage2_candidates:
                 print("\n[Stage 2/3] Hashing images for downscaled duplicate detection...")
                 master_pool = [
                     f
                     for f in candidates
                     if f.suffix.lower() in IMAGE_EXTS
-                    and (protect_thumbs or os.path.abspath(f) not in thumb_only_paths)
+                    and (
+                        protect_thumbs
+                        or not profile.check_thumb_only
+                        or os.path.abspath(f) not in thumb_only_paths
+                    )
                 ]
                 downscale_map = _find_downscaled_duplicates(master_pool, args.threads)
 
-            if stage2_candidates:
-                print(
-                    "\n[Stage 2/3] Running single-open resolution, geometry, and camera EXIF checks..."
+            run_header_checks = not profile.skip_stage2 and any(
+                (
+                    profile.check_corrupt,
+                    profile.check_reso_fluff and bool(reso_fluff),
+                    profile.check_thumb_fluff and bool(thumb_fluff),
+                    profile.check_min_long_side and min_long_side > 0,
+                    profile.check_min_size and args.min_size > 0,
+                    profile.check_aspect_ratio,
+                    profile.check_exif,
                 )
+            )
+
+            if stage2_candidates:
+                if run_header_checks:
+                    print("\n[Stage 2/3] Running single-open Stage 2 checks...")
 
                 def _s2_worker(f: Path):
-                    s2_verdict, ar = _evaluate_stage2_file(
-                        f,
-                        args.min_size,
-                        args.max_ratio,
-                        reso_fluff,
-                        thumb_fluff=thumb_fluff,
-                        min_long_side=min_long_side,
-                        reso_protect=reso_protect,
-                    )
+                    if run_header_checks:
+                        s2_verdict, ar = _evaluate_stage2_file(
+                            f,
+                            args.min_size,
+                            args.max_ratio,
+                            reso_fluff,
+                            thumb_fluff=thumb_fluff,
+                            min_long_side=min_long_side,
+                            reso_protect=reso_protect,
+                            check_corrupt=profile.check_corrupt,
+                            check_reso_fluff=profile.check_reso_fluff,
+                            check_thumb_fluff=profile.check_thumb_fluff,
+                            check_min_long_side=profile.check_min_long_side,
+                            check_min_size=profile.check_min_size,
+                            check_aspect_ratio=profile.check_aspect_ratio,
+                            check_exif=profile.check_exif,
+                        )
+                    else:
+                        s2_verdict, ar = None, 1.0
                     cached_sidecar = (
                         _parse_triage_sidecar(f, has_sibling=_is_multi(f))
                         if is_fast_retriage
@@ -3146,7 +3273,7 @@ def run_triage(args) -> None:
                             continue
 
                         # Fast retriage: re-evaluate cached SigLIP + EVA02 sidecar scores on CPU
-                        if cached is not None and cached.siglip_scores:
+                        if not profile.skip_stage3 and cached is not None and cached.siglip_scores:
                             has_eva = bool(
                                 cached.raw_gen_tags or cached.raw_char_tags or cached.raw_ratings
                             )
@@ -3202,14 +3329,30 @@ def run_triage(args) -> None:
                 len(stage2_candidates) - len(stage3_candidates) - cached_reused
             )
             dest_lbl = "-truefluff" if profile.use_truefluff else "fluff"
-            print(
-                f"  -> Stage 2 complete: {s2_rejected:,} routed to {dest_lbl}, "
-                f"{cached_reused:,} re-evaluated from cached sidecars, "
-                f"{len(stage3_candidates):,} advancing to GPU Stage 3."
-            )
+            if profile.skip_stage3:
+                print(
+                    f"  -> Stage 2 complete: {s2_rejected:,} routed to {dest_lbl}, "
+                    f"{len(stage3_candidates):,} surviving file(s) kept in-place (skip_stage3=true)."
+                )
+            else:
+                print(
+                    f"  -> Stage 2 complete: {s2_rejected:,} routed to {dest_lbl}, "
+                    f"{cached_reused:,} re-evaluated from cached sidecars, "
+                    f"{len(stage3_candidates):,} advancing to GPU Stage 3."
+                )
 
         # --- Stage 3: Cascaded SigLIP (3A) -> EVA02 (3B) ---
-        if stage3_candidates:
+        if stage3_candidates and profile.skip_stage3:
+            for f_path in stage3_candidates:
+                _emit(
+                    TriageVerdict(
+                        f_path,
+                        "KEEP",
+                        "Stage 2 (Pass)",
+                        "passed_stage2 (skip_stage3=true)",
+                    )
+                )
+        elif stage3_candidates:
             device, dtype = resolve_torch_device()
             engine = DualTriageEngine(args.model, device, dtype)
             rating_weights = load_rating_weights()
@@ -3351,10 +3494,20 @@ def run_triage(args) -> None:
     existing_total = logger.existing_truefluff + logger.existing_fluff
     existing_note = f" ({existing_total:,} already in Shimmie2)" if existing_total else ""
 
-    if profile.use_truefluff:
+    total_kept = logger.kept_s1 + logger.kept_s2 + logger.kept_s3
+    if profile.skip_stage3 and profile.use_truefluff:
         print(
             f"\n[✓] Triage complete (profile={profile.name}, {action_word}): "
-            f"Kept {logger.kept_s1 + logger.kept_s3:,} ({logger.kept_s1:,} MD5 + {logger.kept_s3:,} AI) | "
+            f"Kept {total_kept:,} in-place | "
+            f"TrueFluff: {tf_cnt:,} ({len(logger.truefluff_buckets)} buckets){existing_note}"
+        )
+        if logger.truefluff_buckets:
+            top_tf = ", ".join(f"{k}={v:,}" for k, v in logger.truefluff_buckets.most_common(8))
+            print(f"    Top TrueFluff: {top_tf}")
+    elif profile.use_truefluff:
+        print(
+            f"\n[✓] Triage complete (profile={profile.name}, {action_word}): "
+            f"Kept {total_kept:,} ({logger.kept_s1:,} MD5 + {logger.kept_s2 + logger.kept_s3:,} Art) | "
             f"TrueFluff: {tf_cnt:,} ({len(logger.truefluff_buckets)} buckets) | "
             f"Fluff: {fl_cnt:,} ({len(logger.fluff_buckets)} buckets){existing_note}"
         )
@@ -3367,6 +3520,6 @@ def run_triage(args) -> None:
     else:
         print(
             f"\n[✓] Triage complete (profile={profile.name}, {action_word}): "
-            f"Kept {logger.kept_s1 + logger.kept_s3:,} ({logger.kept_s1:,} MD5 + {logger.kept_s3:,} AI) | "
+            f"Kept {total_kept:,} ({logger.kept_s1:,} MD5 + {logger.kept_s2 + logger.kept_s3:,} Art) | "
             f"Comics: {logger.comics:,} | Fluff: {fl_cnt:,}{existing_note}"
         )

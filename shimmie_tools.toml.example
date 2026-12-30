@@ -30,6 +30,16 @@ xattr = true
 # [triage.profiles.twitter_loose.draft_floors]
 # sketch = 0.55
 # monochrome = false        # Set to false or 0 to disable an individual tag rule
+#
+# CPU-only gallery pre-clean: separates thumbnails & downscales into <path>-truefluff/<bucket>/
+# while keeping wide spreads, strips, and scanned covers untouched in the source folders.
+[triage.profiles.pandashelf]
+extends = "truefluff"
+check_aspect_ratio = false
+check_exif = false
+# check_min_size = false       # Uncomment if tiny omake/icons inside galleries should also stay
+# min_long_side = 801          # Inherits [triage] min_long_side if omitted; set 0 to disable
+# thumb_fluff = "800"
 
 [triage-db]
 granular_tags = true

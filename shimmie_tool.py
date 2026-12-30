@@ -745,12 +745,17 @@ def _add_triage_parser(subparsers) -> None:
     parser.add_argument(
         "--profile",
         default="strict",
-        help='Triage rule profile: built-in "strict" or "loose", or a custom [triage.profiles.<name>] in shimmie_tools.toml (Default: strict)',
+        help='Triage rule profile: built-in "strict", "loose", or "truefluff", or a custom [triage.profiles.<name>] in shimmie_tools.toml (Default: strict)',
     )
     parser.add_argument(
         "--fluffy",
         action="store_true",
         help="Shorthand alias for --profile loose",
+    )
+    parser.add_argument(
+        "--truefluff",
+        action="store_true",
+        help="Shorthand alias for --profile truefluff (CPU-only Stage 2 deterministic pass; no MD5/GPU/sidecars)",
     )
     parser.add_argument(
         "--fluff-dir", help="Override output fluff directory (Defaults to <path>-fluff)"
@@ -880,7 +885,7 @@ def _add_triage_parser(subparsers) -> None:
     parser.add_argument(
         "--dedup-downscales",
         action=argparse.BooleanOptionalAction,
-        default=False,
+        default=None,
         help="Route verified downscaled duplicates (same artist, matching ratio & dHash, >=1.25x larger copy exists) to fluff/truefluff",
     )
     parser.add_argument(
@@ -1639,9 +1644,11 @@ def _load_toml_config(
 
 
 def _resolve_active_triage_profile_name(argv: list[str], default_profile: str = "strict") -> str:
-    """Peeks --fluffy / --profile from argv to apply matching [triage.profiles.<name>] CLI defaults."""
+    """Peeks --fluffy / --truefluff / --profile from argv to apply matching [triage.profiles.<name>] CLI defaults."""
     active = default_profile
     for idx, tok in enumerate(argv):
+        if tok == "--truefluff":
+            return "truefluff"
         if tok == "--fluffy":
             return "loose"
         if tok == "--profile" and idx + 1 < len(argv):
@@ -2251,7 +2258,9 @@ def _dispatch(args, parser_csv) -> None:
     elif args.command == "triage":
         from tools import triage
 
-        if getattr(args, "fluffy", False):
+        if getattr(args, "truefluff", False):
+            args.profile = "truefluff"
+        elif getattr(args, "fluffy", False):
             args.profile = "loose"
         triage.run_triage(args)
     elif args.command == "dedup-db":
