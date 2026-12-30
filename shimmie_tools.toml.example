@@ -70,8 +70,20 @@ layout = "flat"            # flat | by-artist
 # api_delay = 0.3
 # chunk_size = 100
 
-# [maintain]
-# steps = "dicts,curate"
+[maintain]
+profile = "quick"          # Built-ins: "quick" | "dicts" | "dedup" | "full" (or custom below)
+
+# Optional: define custom workflows with `extends` and native per-step tool options:
+# [maintain.profiles.post_import]
+# extends = "dicts"
+# steps = ["artists", "characters", "booru", "curate", "dedup", "pools"]
+#
+# [maintain.profiles.post_import.artists]
 # api_lookup_unresolved = true
+#
+# [maintain.profiles.post_import.dedup]
 # global_scan = true
-# pool_tags = "paid_reward,twitter,pixiv"
+# purge = true
+#
+# [maintain.profiles.post_import.pools]
+# tags = ["paid_reward", "twitter", "pixiv"]

@@ -1429,10 +1429,10 @@ def _add_add_rule_parser(subparsers) -> None:
 
 
 def _add_maintain_parser(subparsers) -> None:
-    """Adds the unified maintain orchestrator command."""
+    """Adds the profile-driven maintain orchestrator command."""
     parser = subparsers.add_parser(
         "maintain",
-        help="Run ordered live-DB maintenance steps (dicts, curate, dedup, repair, pools) inheriting per-tool TOML defaults",
+        help="Run profile-driven live-DB maintenance (quick, dicts, dedup, full, or custom TOML profiles)",
         formatter_class=ColorHelpFormatter,
     )
     parser.add_argument("--spath", required=True, help="Path to Shimmie2 root")
@@ -1442,105 +1442,24 @@ def _add_maintain_parser(subparsers) -> None:
         help="Shimmie2 username for history/pool entries (Defaults to config user)",
     )
     parser.add_argument(
+        "--profile",
+        default="quick",
+        help='Maintenance profile: built-in "quick", "dicts", "dedup", "full", or custom [maintain.profiles.<name>] (Default: quick)',
+    )
+    parser.add_argument(
         "--steps",
-        default="dicts,curate",
-        help='Comma-separated steps or groups: artists, characters, booru, curate, dedup, repair, pools, dicts, all (Default: "dicts,curate")',
+        default="",
+        help="Optional comma-separated step override (artists, characters, booru, curate, dedup, repair, pools, dicts, all)",
     )
     parser.add_argument(
         "--skip",
         default="",
-        help="Comma-separated steps or groups to exclude from --steps (e.g., --steps all --skip booru)",
+        help="Comma-separated steps to skip from the active profile (e.g., --skip booru)",
     )
     parser.add_argument(
-        "--api-lookup-unresolved",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="For artists step: query Danbooru /artists.json for unresolved slugs (Default: inherit [mine-artists])",
-    )
-    parser.add_argument(
-        "--junk-artists",
-        default=None,
-        help="For artists step: override junk-artists ignore file (Default: inherit [mine-artists])",
-    )
-    parser.add_argument(
-        "--include-series-implications",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="For characters step: sync series->series parent implications (Default: True)",
-    )
-    parser.add_argument(
-        "--hydrate-posts",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="For booru step: also run Stage B post hydration (--only-tagme) into posts_cache.db",
-    )
-    parser.add_argument(
-        "--rewrites-only",
+        "--plan",
         action="store_true",
-        help="For curate step: fast alias/drop-only pass (skips additive character->series / series->series implications)",
-    )
-    parser.add_argument(
-        "--include-same-res",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="For dedup step: include same-resolution re-encodes (Default: True)",
-    )
-    parser.add_argument(
-        "--global-scan",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="For dedup step: match globally across all artists & artist:tagme (Default: inherit [dedup-db])",
-    )
-    parser.add_argument(
-        "--skip-index",
-        action="store_true",
-        help="For dedup step: skip Pass 1 thumbnail dHashing and use cached dhash_index.db",
-    )
-    parser.add_argument(
-        "--merge-to-master",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="For dedup step: merge tags/source/rating/pools from duplicates onto masters (Default: True)",
-    )
-    parser.add_argument(
-        "--purge",
-        action="store_true",
-        help="For dedup step: chain into interactive YES-confirmed purge of triage:downscale in live mode",
-    )
-    parser.add_argument(
-        "--repair-steps",
-        default="counts,prune-caches",
-        help='For repair step: comma-separated repair-db steps (Default: "counts,prune-caches")',
-    )
-    parser.add_argument(
-        "--pool-tags",
-        "--pool-tag",
-        dest="pool_tags",
-        default=None,
-        help='For pools step: comma-separated timeline bucket(s) to sync (e.g., "paid_reward,twitter,pixiv"; Default: inherit [sync-pools])',
-    )
-    parser.add_argument(
-        "--replace-pools",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="For pools step: pass --replace to sync-pools",
-    )
-    parser.add_argument(
-        "--from-sources",
-        action="store_true",
-        help="For pools step: run sync-pools --from-sources (multi-page Pixiv/platform pools) instead of timeline buckets",
-    )
-    parser.add_argument(
-        "--prune-empty",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="For pools step: delete 0-post pools (Default: True)",
-    )
-    parser.add_argument(
-        "--threads",
-        type=int,
-        default=None,
-        help="Optional thread count override for parallel steps like dedup (Default: inherit [defaults] / tool config)",
+        help="List available profiles and print exact resolved steps/options without modifying anything",
     )
     parser.add_argument(
         "--dry-run",
@@ -2215,9 +2134,8 @@ def setup_parser():
 
     cfg_path, cfg_explicit = _resolve_config_path(sys.argv[1:])
     config_data = _load_toml_config(cfg_path, explicit=cfg_explicit)
-    _apply_toml_defaults(subparsers, config_data, sys.argv[1:])
     if "maintain" in subparsers.choices:
-        sub_defaults = {}
+        argparse_defaults = {}
         for cmd_name, sp in subparsers.choices.items():
             if cmd_name == "maintain":
                 continue
@@ -2225,8 +2143,12 @@ def setup_parser():
             for action in sp._actions:
                 if action.dest != "help":
                     d[action.dest] = action.default
-            sub_defaults[cmd_name] = d
-        subparsers.choices["maintain"].set_defaults(_subcommand_defaults=sub_defaults)
+            argparse_defaults[cmd_name] = d
+        subparsers.choices["maintain"].set_defaults(
+            _argparse_defaults=argparse_defaults,
+            _toml_config=config_data,
+        )
+    _apply_toml_defaults(subparsers, config_data, sys.argv[1:])
     if "sync-pools" in subparsers.choices and "make-csv" in subparsers.choices:
         sp = subparsers.choices["sync-pools"]
         sp_defaults = dict(sp._defaults)
