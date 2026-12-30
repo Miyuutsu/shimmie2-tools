@@ -2,10 +2,12 @@
 
 import csv
 import os
+import sqlite3
 import warnings
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import tqdm
 from PIL import Image
@@ -14,7 +16,9 @@ from functions.common import (
     CACHE_PATH,
     IMAGE_EXTS,
     ROOT_DIR,
+    STAGING_STATE_DB_PATH,
     TAGMAP_DB_PATH,
+    TIMELINE_DB_PATH,
     VIDEO_EXTS,
     BlacklistConfig,
     abs_no_follow,
@@ -182,6 +186,107 @@ def clean_resolution_tags(tags: list[str], media_path: Path) -> list[str]:
     return res_tags
 
 
+def _load_staging_metadata(
+    search_roots: list[Path],
+    state_db_path: Path = STAGING_STATE_DB_PATH,
+) -> tuple[dict[str, list[str]], dict[str, list[str]], set[str]]:
+    """Loads artist/source/pretags from staging_state.db if any search root is a prep-paid batch."""
+    if not search_roots or not state_db_path.is_file():
+        return {}, {}, set()
+
+    resolved_roots = [p.resolve() for p in search_roots]
+    by_path: dict[str, list[str]] = {}
+    by_md5: dict[str, list[str]] = {}
+    matched_dirs: set[str] = set()
+
+    try:
+        with sqlite3.connect(state_db_path) as conn:
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='staged_files'"
+            ).fetchone()
+            if not has_table:
+                return {}, {}, set()
+
+            all_sdirs = [
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT DISTINCT staging_dir FROM staged_files WHERE staging_dir != ''"
+                ).fetchall()
+                if r[0]
+            ]
+            for sdir_str in all_sdirs:
+                sdir_path = Path(sdir_str).resolve()
+                if any(
+                    root == sdir_path or root.is_relative_to(sdir_path) for root in resolved_roots
+                ):
+                    matched_dirs.add(sdir_str)
+
+            for sdir_str in sorted(matched_dirs):
+                cur = conn.execute(
+                    "SELECT staged_path, md5, artist, source_url, extra_tags "
+                    "FROM staged_files WHERE staging_dir = ? AND staged_path != ''",
+                    (sdir_str,),
+                )
+                while batch := cur.fetchmany(5000):
+                    for staged_str, md5, artist, source_url, extra_csv in batch:
+                        tags = [t.strip() for t in (extra_csv or "").split(",") if t.strip()]
+                        lower_seen = {t.lower() for t in tags}
+                        if artist and f"artist:{artist.lower()}" not in lower_seen:
+                            tags.append(f"artist:{artist}")
+                            lower_seen.add(f"artist:{artist.lower()}")
+                        if source_url and f"source:{source_url.lower()}" not in lower_seen:
+                            tags.append(f"source:{source_url}")
+                            lower_seen.add(f"source:{source_url.lower()}")
+                        if tags:
+                            by_path[os.path.abspath(staged_str)] = tags
+                            if md5:
+                                by_md5.setdefault(str(md5).strip().lower(), tags)
+    except sqlite3.Error as exc:
+        print(f"[WARNING] Could not read staging_state.db: {exc}")
+        return {}, {}, set()
+
+    return by_path, by_md5, matched_dirs
+
+
+def _detect_timeline_buckets(
+    imported_md5s: list[str],
+    timeline_db_path: Path = TIMELINE_DB_PATH,
+) -> list[str]:
+    """Returns distinct timeline_index.db bucket names matched by the imported MD5s."""
+    unique_md5s = sorted({m.strip().lower() for m in imported_md5s if m and m.strip()})
+    if not unique_md5s or not timeline_db_path.is_file():
+        return []
+
+    buckets: set[str] = set()
+    try:
+        with sqlite3.connect(timeline_db_path) as conn:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(timeline_items)")}
+            if not cols:
+                return []
+            has_bucket = "bucket" in cols
+            for i in range(0, len(unique_md5s), 900):
+                chunk = unique_md5s[i : i + 900]
+                ph = ",".join("?" * len(chunk))
+                if has_bucket:
+                    for (b,) in conn.execute(
+                        f"SELECT DISTINCT bucket FROM timeline_items WHERE md5 IN ({ph})",
+                        chunk,
+                    ):
+                        if b and str(b).strip():
+                            buckets.add(str(b).strip().lower())
+                elif conn.execute(
+                    f"SELECT 1 FROM timeline_items WHERE md5 IN ({ph}) LIMIT 1",
+                    chunk,
+                ).fetchone():
+                    buckets.add("paid_reward")
+                    break
+    except sqlite3.Error as exc:
+        print(f"[WARNING] Could not read timeline_index.db for --sync-pools: {exc}")
+        return []
+
+    return sorted(buckets)
+
+
 def compile_metadata(
     image: Path,
     post: dict[str, str | list[str]],
@@ -190,10 +295,13 @@ def compile_metadata(
     dynamic_mappings: dict[str, str],
     single_tag_cache: dict[str, tuple[str, ...]] | None = None,
     context: TagCurationContext | None = None,
+    extra_tags: list[str] | None = None,
 ) -> tuple[str, str, list[str], str | None]:
     """Curates tags, resolves the highest-priority source URL, and calculates the post rating."""
     tags: list[str] = []
     tags.extend(args.pretags)
+    if extra_tags:
+        tags.extend(extra_tags)
     tags.extend(post.get("general", ()))  # type: ignore[arg-type]
     tags.extend(f"character:{t}" for t in post.get("character", ()))
     tags.extend(f"series:{t}" for t in post.get("series", ()))
@@ -275,6 +383,7 @@ def process_image_result(
     cache_updates: list[tuple[ResolutionData, str, list[str], str | None]] | None = None,
     single_tag_cache: dict[str, tuple[str, ...]] | None = None,
     context: TagCurationContext | None = None,
+    extra_tags: list[str] | None = None,
 ) -> tuple[list[str] | None, ImportItem | None, str | None, tuple[str, str] | None]:
     """Processes a single resolved media file into a CSV row, ImportItem, thumbnail key, or skip log entry."""
     if res_data.exists == "error":
@@ -298,6 +407,7 @@ def process_image_result(
         dynamic_mappings,
         single_tag_cache=single_tag_cache,
         context=context,
+        extra_tags=extra_tags,
     )
 
     if matched_rules := _matches_blacklist(tag_list, blacklist_cfg):
@@ -486,10 +596,25 @@ def run(args) -> None:
     dynamic_mappings = load_tagmap(getattr(args, "use_map_csv", None))
     print(f"[INFO] Loaded {len(dynamic_mappings):,} dynamic tag mappings.")
 
+    staged_by_path: dict[str, list[str]] = {}
+    staged_by_md5: dict[str, list[str]] = {}
+    matched_staging_dirs: set[str] = set()
+    if getattr(args, "staging_meta", True):
+        search_roots = [
+            Path(p) for p in dict.fromkeys(x for x in (args.image_path, args.video_path) if x)
+        ]
+        staged_by_path, staged_by_md5, matched_staging_dirs = _load_staging_metadata(search_roots)
+        if matched_staging_dirs:
+            print(
+                f"[INFO] Staging batch detected: loaded metadata for {len(staged_by_path):,} file(s) "
+                "from staging_state.db (skipping need for --stamp-sidecars)."
+            )
+
     csv_rows: list[list[str]] = []
     import_items: list[ImportItem] = []
     existing_thumbs: set[str] = set()
     all_skips: list[tuple[str, str]] = []
+    untracked_staged = 0
 
     curation_ctx = get_curation_context(mappings)
     single_tag_cache: dict[str, tuple[str, ...]] = {}
@@ -500,6 +625,14 @@ def run(args) -> None:
             cache_updates: list[tuple[ResolutionData, str, list[str], str | None]] = []
 
             for img, res_data in zip(batch, results, strict=True):
+                staging_tags = None
+                if matched_staging_dirs:
+                    staging_tags = staged_by_path.get(str(abs_no_follow(img)))
+                    if staging_tags is None and res_data.md5:
+                        staging_tags = staged_by_md5.get(res_data.md5.lower())
+                    if staging_tags is None:
+                        untracked_staged += 1
+
                 row, import_item, thumb_key, skip_info = process_image_result(
                     img,
                     res_data,
@@ -510,6 +643,7 @@ def run(args) -> None:
                     cache_updates=cache_updates,
                     single_tag_cache=single_tag_cache,
                     context=curation_ctx,
+                    extra_tags=staging_tags,
                 )
                 if skip_info:
                     all_skips.append(skip_info)
@@ -528,6 +662,12 @@ def run(args) -> None:
             if thumb_tasks:
                 _generate_thumbnails(thumb_tasks, executor)
 
+    if matched_staging_dirs and untracked_staged:
+        print(
+            f"[⚠️ WARNING] {untracked_staged:,} file(s) in staging batch had no matching row in "
+            "staging_state.db (likely stray files added outside prep-paid)."
+        )
+
     out_dir = args.image_path or args.video_path
     if all_skips:
         write_skips_log(out_dir, all_skips)
@@ -540,8 +680,43 @@ def run(args) -> None:
             threads=args.threads,
             skip_existing=args.skip_existing,
         )
+        if getattr(args, "sync_pools", False):
+            if not import_items:
+                print("[INFO] --sync-pools skipped (0 items imported).")
+            else:
+                buckets = _detect_timeline_buckets([item.md5 for item in import_items if item.md5])
+                if not buckets:
+                    print(
+                        "[INFO] --sync-pools skipped (no matching timeline_index.db rows for this batch)."
+                    )
+                else:
+                    from tools import sync_pools
+
+                    sp_defaults = dict(getattr(args, "_sync_pools_defaults", None) or {})
+                    want_prune = bool(sp_defaults.get("prune_empty", True))
+                    print(
+                        f"\n[*] --sync-pools: syncing {len(buckets)} timeline bucket(s): "
+                        f"{', '.join(buckets)}"
+                    )
+                    for b_idx, bucket in enumerate(buckets):
+                        is_last = b_idx == len(buckets) - 1
+                        pool_ns = dict(sp_defaults)
+                        pool_ns.update(
+                            spath=args.spath,
+                            user=getattr(args, "user", None),
+                            tag=bucket,
+                            from_db=False,
+                            from_sources=False,
+                            dry_run=False,
+                            prune_empty=want_prune if is_last else False,
+                        )
+                        sync_pools.run_sync_pools(SimpleNamespace(**pool_ns))
     else:
         csv_rows.sort()
         write_output(out_dir, csv_rows, args.chunk_size)
+        if getattr(args, "sync_pools", False):
+            print(
+                "[INFO] --sync-pools skipped (requires --direct-import so posts exist in PostgreSQL first)."
+            )
 
     print(f"\n[✓] Processed {len(files):,} file(s) across {len(batches):,} batch(es).")

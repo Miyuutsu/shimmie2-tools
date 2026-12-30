@@ -285,6 +285,18 @@ def _add_csv_parser(subparsers):
     parser.add_argument(
         "--chunk-size", type=int, default=500, help="Split CSV into chunks (Default: 500 lines)"
     )
+    parser.add_argument(
+        "--staging-meta",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Auto-inject artist/source/pretags from staging_state.db when importing a prep-paid batch (Default: True)",
+    )
+    parser.add_argument(
+        "--sync-pools",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="After --direct-import, auto-sync matching timeline_index.db pool bucket(s) for this batch",
+    )
     _add_xattr_args(parser)
     return parser
 
@@ -2215,6 +2227,13 @@ def setup_parser():
                     d[action.dest] = action.default
             sub_defaults[cmd_name] = d
         subparsers.choices["maintain"].set_defaults(_subcommand_defaults=sub_defaults)
+    if "sync-pools" in subparsers.choices and "make-csv" in subparsers.choices:
+        sp = subparsers.choices["sync-pools"]
+        sp_defaults = dict(sp._defaults)
+        for action in sp._actions:
+            if action.dest != "help":
+                sp_defaults[action.dest] = action.default
+        subparsers.choices["make-csv"].set_defaults(_sync_pools_defaults=sp_defaults)
     if cfg_log_dir := config_data.get("defaults", {}).get("log_dir"):
         parser.set_defaults(log_dir=str(cfg_log_dir))
 

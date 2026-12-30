@@ -48,6 +48,7 @@ threads = 4
 batch = 100
 direct_import = true
 update_cache = true
+sync_pools = true
 xattr = true
 
 # [mine-artists]
